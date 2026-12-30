@@ -1,8 +1,11 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/Syluxso/byz-notifications/store"
 )
 
 type emailConfigRequest struct {
@@ -53,7 +56,12 @@ func (s *Server) deleteEmailConfig(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusBadRequest, "id must be a valid UUID")
 		return
 	}
-	if err := s.opts.Store.DeleteEmailConfig(r.Context(), id); err != nil {
+	err := s.opts.Store.DeleteEmailConfig(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeMessage(w, http.StatusNotFound, "Email config not found")
+		return
+	}
+	if err != nil {
 		s.log.Error("delete email config", "id", id, "err", err)
 		writeMessage(w, http.StatusInternalServerError, "Internal server error")
 		return

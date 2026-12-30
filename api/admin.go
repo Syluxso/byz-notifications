@@ -141,7 +141,7 @@ func (s *Server) tableData(w http.ResponseWriter, r *http.Request) {
 	var total int64
 	if err := db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM "+qualified+where, params...).Scan(&total); err != nil {
 		s.log.Error("admin db count", "table", table, "err", err)
-		writeMessage(w, http.StatusBadRequest, "Query failed: "+err.Error())
+		writeMessage(w, http.StatusBadRequest, "Query failed; check the filter values")
 		return
 	}
 

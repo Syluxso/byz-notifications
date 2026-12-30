@@ -24,14 +24,43 @@ api/                # net/http routes, auth/tenant/recipient scope, admin ops
 internal/consumer/  # franz-go Kafka consumers + HTML-escaped email templates
 ```
 
+## Who May Call What
+
+| Route | Allowed |
+|---|---|
+| `/api/v1/admin/db/*`, `/api/v1/admin/logs`, `/api/v1/admin/email-config` | Operators only |
+| `POST /api/v1/email/send` (and the `/admin/email/send` alias) | Operators, or a service token sending as its own org |
+| `POST /api/v1/notifications/in-app` | Any token with an `organization_id`, for its own org; operators for any org |
+| Inbox reads and writes (list, unread-count, read, mark-all-read, delete) | Any token with an `organization_id`, for one user in that org |
+| `GET /api/v1/notifications/stream` | User tokens only, for their own bell |
+
+- **Operator**: a password login through IAM's `byz-admin` client (`grant_type=password`, `client_id=byz-admin`), the same rule byz-iam and byz-directory use. IAM issues that client's tokens only to users of the org that owns it. Role claims are not trusted for this.
+- **Service token**: `grant_type=client_credentials`. It names the user in `X-Recipient-Id` (or `?userId`) and only ever reaches that user's rows in its own org.
+- Every inbox query filters on `organization_id` as well as `user_id`. Rows created before V5 carry the all-zeros org: run `scripts/backfill-org.sql` once so they stay visible.
+
+## Stuck Kafka record
+
+The consumer retries a failing record with backoff (up to 30s) until it succeeds or the handler marks it permanent (bad JSON, missing ids). A record that keeps failing for any other reason blocks its partition. To spot one:
+
+- `notifications_consumer_record_attempts{topic,partition}` keeps rising (it drops to 0 once the record is handled), and `notifications_consumer_lag` grows.
+- The log repeats `kafka handle failed; retrying` with the same `partition` and `offset` and a rising `attempt`.
+
+Fix the cause if you can (usually Postgres). To skip the record instead, stop the service and move the group past it, then start the service:
+
+```sh
+kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 --group notifications \
+  --topic <topic>:<partition> --reset-offsets --to-offset <offset+1> --execute
+```
+
 ## Local Run & Tests
 
 ```sh
 # Unit tests (DB tests skip when TEST_DB_URL is unset)
 go test -race ./...
 
-# Full E2E suite against Postgres 16 + in-process Kafka (kfake) + mock providers
-TEST_DB_URL='postgres://db:db@127.0.0.1:5432/notifications?sslmode=disable' go test -race -v ./...
+# Full E2E suite against Postgres 16 + in-process Kafka (kfake) + mock providers.
+# -p 1: the root and schema packages both reset the same database.
+TEST_DB_URL='postgres://db:db@127.0.0.1:5432/notifications?sslmode=disable' go test -p 1 -race -v ./...
 
 # Build binary
 make build

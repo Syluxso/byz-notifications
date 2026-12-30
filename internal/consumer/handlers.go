@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Syluxso/byz-notifications/api"
@@ -74,6 +75,39 @@ type Handlers struct {
 	SSE    *sse.Hub
 	Email  *api.EmailSender
 	Logger *slog.Logger
+
+	brandMu    sync.Mutex
+	brandCache map[string]cachedBrand
+}
+
+// brandTTL bounds how long a changed brand name takes to reach lifecycle
+// emails. The lookup decrypts the org's email config, so it is cached.
+const brandTTL = 5 * time.Minute
+
+type cachedBrand struct {
+	name    string
+	expires time.Time
+}
+
+// brandName returns the org's email brand name, cached for brandTTL.
+func (h *Handlers) brandName(ctx context.Context, orgID string) string {
+	now := time.Now()
+	h.brandMu.Lock()
+	if c, ok := h.brandCache[orgID]; ok && now.Before(c.expires) {
+		h.brandMu.Unlock()
+		return c.name
+	}
+	h.brandMu.Unlock()
+
+	name := h.Store.BrandName(ctx, orgID)
+
+	h.brandMu.Lock()
+	if h.brandCache == nil {
+		h.brandCache = make(map[string]cachedBrand)
+	}
+	h.brandCache[orgID] = cachedBrand{name: name, expires: now.Add(brandTTL)}
+	h.brandMu.Unlock()
+	return name
 }
 
 // Handle dispatches a record by topic.
@@ -136,7 +170,7 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
 				return Permanent(errMissingIDs(ev.Type))
 			}
-			b = resolveBrand(h.Store.BrandName(ctx, ev.OrganizationID))
+			b = resolveBrand(h.brandName(ctx, ev.OrganizationID))
 		default:
 			log.Info("ignoring unknown user lifecycle event", "type", ev.Type, "event_id", ev.EventID)
 			return nil
@@ -442,16 +476,20 @@ func (h *Handlers) insertInApp(
 	if err != nil {
 		return nil, err
 	}
-	unread, _ := store.UnreadCount(ctx, tx, userID, orgID)
 	if h.SSE == nil {
 		return nil, nil
 	}
+	// Runs after commit. The count is read then, outside the transaction, so a
+	// failed count cannot abort the insert; on failure unreadCount is omitted
+	// rather than sent as a wrong 0.
 	return func() {
-		h.SSE.Publish(sse.StreamKey(orgID, userID), map[string]any{
-			"type":         "new_notification",
-			"notification": created,
-			"unreadCount":  unread,
-		})
+		payload := map[string]any{"type": "new_notification", "notification": created}
+		if unread, err := store.UnreadCount(ctx, h.Store.DB(), userID, orgID); err != nil {
+			h.logger().Warn("unread count after create failed", "user_id", userID, "err", err)
+		} else {
+			payload["unreadCount"] = unread
+		}
+		h.SSE.Publish(sse.StreamKey(orgID, userID), payload)
 	}, nil
 }
 
@@ -500,7 +538,7 @@ func sanitizeOptionalUUID(p *string, field string) (*string, error) {
 
 type missingIDsError string
 
-func (e missingIDsError) Error() string   { return string(e) + " requires userId and organizationId" }
+func (e missingIDsError) Error() string    { return string(e) + " requires userId and organizationId" }
 func errMissingIDs(eventType string) error { return missingIDsError(eventType) }
 
 func isUUID(s string) bool {

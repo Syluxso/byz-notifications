@@ -193,11 +193,19 @@ func (s *Store) UpsertEmailConfig(ctx context.Context, orgID, provider string, i
 	return s.maskConfig(saved), nil
 }
 
-// DeleteEmailConfig deletes a provider config row by primary key.
+// DeleteEmailConfig deletes a provider config row by primary key, returning
+// ErrNotFound when no row has that id.
 func (s *Store) DeleteEmailConfig(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM notifications.email_provider_configs WHERE id = $1`, id)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM notifications.email_provider_configs WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("delete email config: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete email config: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

@@ -109,18 +109,16 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID, orgID)
-	if err != nil {
-		s.log.Warn("unread count after create failed", "user_id", userID, "org_id", orgID, "err", err)
-	}
-
 	// Non-blocking fan-out after DB commit (called directly to preserve ordering).
 	if s.opts.SSE != nil {
-		s.opts.SSE.Publish(sse.StreamKey(orgID, userID), map[string]any{
-			"type":         "new_notification",
-			"notification": created,
-			"unreadCount":  unread,
-		})
+		payload := map[string]any{"type": "new_notification", "notification": created}
+		// Omit unreadCount rather than send a wrong 0 when the count fails.
+		if unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID, orgID); err != nil {
+			s.log.Warn("unread count after create failed", "user_id", userID, "org_id", orgID, "err", err)
+		} else {
+			payload["unreadCount"] = unread
+		}
+		s.opts.SSE.Publish(sse.StreamKey(orgID, userID), payload)
 	}
 	writeJSON(w, http.StatusCreated, created)
 }

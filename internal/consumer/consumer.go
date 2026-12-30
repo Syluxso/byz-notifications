@@ -71,6 +71,7 @@ var (
 	recordsCnt  *prometheus.CounterVec
 	errorsCnt   *prometheus.CounterVec
 	lagGauge    *prometheus.GaugeVec
+	retryGauge  *prometheus.GaugeVec
 )
 
 func initMetrics() {
@@ -87,7 +88,11 @@ func initMetrics() {
 			Name: "notifications_consumer_lag",
 			Help: "Records behind partition high watermark after the last poll.",
 		}, []string{"consumer", "topic", "partition"})
-		prometheus.MustRegister(recordsCnt, errorsCnt, lagGauge)
+		retryGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "notifications_consumer_record_attempts",
+			Help: "Failed attempts so far on the record a partition is stuck on; 0 once it is handled. A value that keeps rising means a poison record (see README).",
+		}, []string{"consumer", "topic", "partition"})
+		prometheus.MustRegister(recordsCnt, errorsCnt, lagGauge, retryGauge)
 	})
 }
 
@@ -175,9 +180,15 @@ func (c *Consumer) Run(ctx context.Context) {
 	}
 }
 
+// handleOne retries a record until it succeeds or is Permanent. A record that
+// fails for a reason the handler does not mark Permanent blocks its partition;
+// notifications_consumer_record_attempts and the attempt count in the log show
+// it. README "Stuck Kafka record" covers moving past one.
 func (c *Consumer) handleOne(ctx context.Context, rec *kgo.Record) bool {
 	backoff := c.opts.MinBackoff
-	for {
+	attempts := c.retryGaugeFor(rec)
+	defer attempts.Set(0)
+	for attempt := 1; ; attempt++ {
 		err := c.callSafe(ctx, rec)
 		if err == nil {
 			recordsCnt.WithLabelValues(c.opts.Name, "ok").Inc()
@@ -192,7 +203,9 @@ func (c *Consumer) handleOne(ctx context.Context, rec *kgo.Record) bool {
 			break
 		}
 		errorsCnt.WithLabelValues(c.opts.Name, "handle").Inc()
-		c.opts.Logger.Warn("kafka handle failed; retrying", "consumer", c.opts.Name, "topic", rec.Topic, "offset", rec.Offset, "backoff", backoff, "err", err)
+		attempts.Set(float64(attempt))
+		c.opts.Logger.Warn("kafka handle failed; retrying", "consumer", c.opts.Name, "topic", rec.Topic,
+			"partition", rec.Partition, "offset", rec.Offset, "attempt", attempt, "backoff", backoff, "err", err)
 		select {
 		case <-ctx.Done():
 			return false
@@ -211,6 +224,10 @@ func (c *Consumer) handleOne(ctx context.Context, rec *kgo.Record) bool {
 		c.opts.Logger.Warn("kafka commit failed", "consumer", c.opts.Name, "topic", rec.Topic, "offset", rec.Offset, "err", err)
 	}
 	return true
+}
+
+func (c *Consumer) retryGaugeFor(rec *kgo.Record) prometheus.Gauge {
+	return retryGauge.WithLabelValues(c.opts.Name, rec.Topic, strconv.Itoa(int(rec.Partition)))
 }
 
 func (c *Consumer) callSafe(ctx context.Context, rec *kgo.Record) (err error) {

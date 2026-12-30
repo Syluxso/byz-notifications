@@ -741,6 +741,10 @@ func TestEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"columns"`) || !strings.Contains(string(raw), `"rows"`) {
 		t.Fatalf("admin db rows = %d %s", resp.StatusCode, raw)
 	}
+	// Deleting an email config that does not exist is a 404, not a silent 204.
+	if resp, _ := doJSON(t, http.MethodDelete, httpSrv.URL+"/api/v1/admin/email-config/"+uuid.NewString(), operatorTok, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete missing email config = %d, want 404", resp.StatusCode)
+	}
 	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables/unknown_table", operatorTok, nil, nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown db table = %d, want 400", resp.StatusCode)
 	}

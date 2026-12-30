@@ -31,15 +31,16 @@ KAFKA_CONSUMER_GROUP=notifications
    sudo supervisorctl update notifications
    sudo supervisorctl status notifications
    ```
-4. Verify logs show `baselined flyway migrations` (`count=6`) on the first start against a Flyway-managed DB, and zero DDL errors.
-5. Smoke test:
+4. Backfill the org onto notifications created before V5, or their users stop seeing them (inbox reads filter by org). Follow the header of `scripts/backfill-org.sql`; it waits for you to type `COMMIT;`.
+5. Verify logs show `baselined flyway migrations` (`count=6`) on the first start against a Flyway-managed DB, and zero DDL errors.
+6. Smoke test:
    ```sh
    curl -sf http://127.0.0.1:8081/actuator/health
    curl -sf http://127.0.0.1:8081/readyz
    curl -sf http://127.0.0.1:8081/metrics | head -n 5
    ```
-6. Verify a live browser notification bell connects to `/api/v1/notifications/stream`, receives `:ping`, and receives real-time events on `POST /api/v1/notifications/in-app`.
-7. Verify `GET /api/v1/admin/email-config` lists existing org configs with masked `keyHint` (no decryption errors).
+7. Verify a live browser notification bell connects to `/api/v1/notifications/stream`, receives `:ping`, and receives real-time events on `POST /api/v1/notifications/in-app`.
+8. Verify `GET /api/v1/admin/email-config` (with an operator token: a byz-admin console login) lists existing org configs with masked `keyHint` (no decryption errors).
 
 ## Rollback
 
