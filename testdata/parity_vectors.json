@@ -1,0 +1,27 @@
+{
+  "decisions": {
+    "dropLegacySidecars8084And8085": true,
+    "keepAdminDbAndLogs": true,
+    "keepUserIdOnlyReadFilter": true
+  },
+  "aesGcmVector": {
+    "algorithm": "AES/GCM/NoPadding",
+    "ivBytes": 12,
+    "tagBits": 128,
+    "keyBase64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "ivBase64": "AQIDBAUGBwgJCgsM",
+    "plaintext": "{\"apiKey\":\"SG.test-key-1234\",\"fromEmail\":\"noreply@example.com\",\"fromName\":\"Byzantine\",\"brandName\":\"Swell\"}",
+    "encoded": "AQIDBAUGBwgJCgsM:Rma2Uk4yEfOhZ5QLvKwA+5fjI9ec1R1fOAP2objY/uQEimwSIguKysDg7k3k0e11cXa6VATn/0fqv+2E3D0pHIWqiB1/YBgM+YkemjmXb0XJVveUzmps/pHD+cQP+Y061EJHAJeUxEui9qZDOV82k1vbZq8YaXdqPjk=",
+    "source": "Node crypto aes-256-gcm matching Java CredentialEncryptionService (base64(iv):base64(ct+tag))"
+  },
+  "iamUserEventTypes": [
+    "user.registered",
+    "user.password_reset_requested",
+    "device.registered",
+    "device.revoked"
+  ],
+  "deprecatedAliases": [
+    "/api/notifications",
+    "/api/v1/admin/email/send"
+  ]
+}
