@@ -5,7 +5,6 @@ package sse
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -61,28 +60,38 @@ func New(opts Options) *Hub {
 // Subscribe streams SSE events to w until the client disconnects, TTL elapses,
 // or Close is called. Slow clients are pruned instead of blocking publishers.
 func (h *Hub) Subscribe(ctx context.Context, w http.ResponseWriter, userID string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, `{"message":"streaming unsupported"}`, http.StatusInternalServerError)
+	sub := &subscriber{ch: make(chan []byte, clientBufferSize)}
+	if !h.add(userID, sub) {
 		return
 	}
+	defer h.remove(userID, sub)
 
-	// Ensure no inherited server write deadline interrupts the stream.
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
+	const writeTimeout = 15 * time.Second
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
 
-	sub := &subscriber{ch: make(chan []byte, clientBufferSize)}
-	if !h.add(userID, sub) {
+	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := rc.Flush(); err != nil {
 		return
 	}
-	defer h.remove(userID, sub)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	writeFrame := func(frame []byte) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if _, err := w.Write(frame); err != nil {
+			return false
+		}
+		if err := rc.Flush(); err != nil {
+			return false
+		}
+		_ = rc.SetWriteDeadline(time.Time{})
+		return true
+	}
 
 	ping := time.NewTicker(h.heartbeat)
 	defer ping.Stop()
@@ -102,15 +111,13 @@ func (h *Hub) Subscribe(ctx context.Context, w http.ResponseWriter, userID strin
 			if !ok {
 				return
 			}
-			if _, err := w.Write(msg); err != nil {
+			if !writeFrame(msg) {
 				return
 			}
-			flusher.Flush()
 		case <-ping.C:
-			if _, err := fmt.Fprint(w, ":ping\n\n"); err != nil {
+			if !writeFrame([]byte(":ping\n\n")) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -56,6 +57,13 @@ func scanNotification(row interface{ Scan(dest ...any) error }) (Notification, e
 		&n.Title, &n.Message, &n.Link, &n.Data,
 		&n.Source, &n.Priority, &n.ReadAt, &n.CreatedAt,
 	)
+	if err == nil {
+		n.CreatedAt = n.CreatedAt.UTC()
+		if n.ReadAt != nil {
+			t := n.ReadAt.UTC()
+			n.ReadAt = &t
+		}
+	}
 	return n, err
 }
 
@@ -118,6 +126,9 @@ func ListNotifications(ctx context.Context, q DBTX, userID, status string, page,
 	}
 	if size <= 0 {
 		size = 20
+	}
+	if page > math.MaxInt/size {
+		return []Notification{}, 0, fmt.Errorf("page out of range")
 	}
 
 	var total int64

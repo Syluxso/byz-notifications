@@ -50,29 +50,22 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return nil
 }
 
-// ProcessedEventExists reports whether a Kafka event_id was already handled.
-func ProcessedEventExists(ctx context.Context, q DBTX, eventID string) (bool, error) {
-	var exists bool
-	err := q.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM notifications.processed_events WHERE event_id = $1)`,
-		eventID,
-	).Scan(&exists)
-	if err != nil {
-		return false, fmt.Errorf("check processed_events: %w", err)
-	}
-	return exists, nil
-}
-
-// MarkEventProcessed records event_id inside the caller's transaction.
-func MarkEventProcessed(ctx context.Context, q DBTX, eventID, eventType string) error {
-	_, err := q.ExecContext(ctx, `
+// ClaimProcessedEvent atomically claims event_id inside the caller's
+// transaction. Returns (true, nil) for the first worker to claim it and
+// (false, nil) if another transaction already claimed it.
+func ClaimProcessedEvent(ctx context.Context, q DBTX, eventID, eventType string) (bool, error) {
+	res, err := q.ExecContext(ctx, `
 		INSERT INTO notifications.processed_events (event_id, event_type)
 		VALUES ($1, $2)
 		ON CONFLICT (event_id) DO NOTHING`,
 		eventID, eventType,
 	)
 	if err != nil {
-		return fmt.Errorf("insert processed_events: %w", err)
+		return false, fmt.Errorf("claim processed_events: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("claim processed_events rows: %w", err)
+	}
+	return n > 0, nil
 }

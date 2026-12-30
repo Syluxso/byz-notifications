@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Syluxso/byz-notifications/drivers"
@@ -41,8 +42,8 @@ type address struct {
 
 func (d *Driver) Send(ctx context.Context, creds map[string]string, msg drivers.Message) error {
 	payload := map[string]any{
-		"from":    address{Email: creds["fromEmail"], Name: creds["fromName"]},
-		"to":      []address{{Email: msg.ToEmail, Name: msg.ToName}},
+		"from":    address{Email: creds["fromEmail"], Name: strings.TrimSpace(creds["fromName"])},
+		"to":      []address{{Email: msg.ToEmail, Name: strings.TrimSpace(msg.ToName)}},
 		"subject": msg.Subject,
 		"html":    msg.HTMLBody,
 	}
@@ -64,6 +65,7 @@ func (d *Driver) Send(ctx context.Context, creds map[string]string, msg drivers.
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

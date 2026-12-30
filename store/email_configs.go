@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -110,55 +111,65 @@ func (s *Store) BrandName(ctx context.Context, orgID string) string {
 	return strings.TrimSpace(creds[BrandNameKey])
 }
 
-// UpsertEmailConfig creates or updates an org's email config, matching Java's
-// exact merge semantics:
+// UpsertEmailConfig creates or updates an org's email config transactionally
+// (FOR UPDATE lock on existing row so concurrent key rotations cannot clobber
+// each other), matching Java's exact merge semantics:
 //   - Blank or omitted apiKey keeps the stored apiKey.
 //   - Omitted brandName key keeps the stored brandName; explicit "" clears it.
 //   - Upsert always sets active = true.
 func (s *Store) UpsertEmailConfig(ctx context.Context, orgID, provider string, incoming map[string]string) (EmailProviderConfigResponse, error) {
-	merged := make(map[string]string, len(incoming))
-	for k, v := range incoming {
-		merged[k] = v
-	}
+	var saved EmailProviderConfig
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		merged := make(map[string]string, len(incoming))
+		for k, v := range incoming {
+			merged[k] = v
+		}
 
-	existing, err := s.GetEmailConfigByOrg(ctx, orgID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return EmailProviderConfigResponse{}, err
-	}
-	if err == nil {
-		if stored, derr := s.DecryptCredentials(existing.CredentialsEncrypted); derr == nil {
-			if strings.TrimSpace(merged["apiKey"]) == "" && stored["apiKey"] != "" {
-				merged["apiKey"] = stored["apiKey"]
-			}
-			if _, hasBrand := merged[BrandNameKey]; !hasBrand {
-				if prev, ok := stored[BrandNameKey]; ok {
-					merged[BrandNameKey] = prev
+		var existingEnc string
+		err := tx.QueryRowContext(ctx, `
+			SELECT credentials_encrypted
+			FROM notifications.email_provider_configs
+			WHERE organization_id = $1
+			FOR UPDATE`, orgID).Scan(&existingEnc)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("lock email config: %w", err)
+		}
+		if err == nil {
+			if stored, derr := s.DecryptCredentials(existingEnc); derr == nil {
+				if strings.TrimSpace(merged["apiKey"]) == "" && stored["apiKey"] != "" {
+					merged["apiKey"] = stored["apiKey"]
 				}
+				if _, hasBrand := merged[BrandNameKey]; !hasBrand {
+					if prev, ok := stored[BrandNameKey]; ok {
+						merged[BrandNameKey] = prev
+					}
+				}
+			} else {
+				slog.Warn("email config decrypt failed during upsert merge", "org_id", orgID, "err", derr)
 			}
 		}
-	}
 
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return EmailProviderConfigResponse{}, fmt.Errorf("marshal credentials: %w", err)
-	}
-	enc, err := s.cipher.Encrypt(string(raw))
-	if err != nil {
-		return EmailProviderConfigResponse{}, err
-	}
+		raw, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("marshal credentials: %w", err)
+		}
+		enc, err := s.cipher.Encrypt(string(raw))
+		if err != nil {
+			return err
+		}
 
-	var saved EmailProviderConfig
-	err = s.db.QueryRowContext(ctx, `
-		INSERT INTO notifications.email_provider_configs (organization_id, provider, credentials_encrypted, active)
-		VALUES ($1, $2, $3, true)
-		ON CONFLICT (organization_id) DO UPDATE SET
-			provider = EXCLUDED.provider,
-			credentials_encrypted = EXCLUDED.credentials_encrypted,
-			active = true,
-			updated_at = now()
-		RETURNING id, organization_id, provider, credentials_encrypted, active, created_at, updated_at`,
-		orgID, provider, enc).
-		Scan(&saved.ID, &saved.OrganizationID, &saved.Provider, &saved.CredentialsEncrypted, &saved.Active, &saved.CreatedAt, &saved.UpdatedAt)
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO notifications.email_provider_configs (organization_id, provider, credentials_encrypted, active)
+			VALUES ($1, $2, $3, true)
+			ON CONFLICT (organization_id) DO UPDATE SET
+				provider = EXCLUDED.provider,
+				credentials_encrypted = EXCLUDED.credentials_encrypted,
+				active = true,
+				updated_at = now()
+			RETURNING id, organization_id, provider, credentials_encrypted, active, created_at, updated_at`,
+			orgID, provider, enc).
+			Scan(&saved.ID, &saved.OrganizationID, &saved.Provider, &saved.CredentialsEncrypted, &saved.Active, &saved.CreatedAt, &saved.UpdatedAt)
+	})
 	if err != nil {
 		return EmailProviderConfigResponse{}, fmt.Errorf("upsert email config: %w", err)
 	}
@@ -177,6 +188,7 @@ func (s *Store) DeleteEmailConfig(ctx context.Context, id string) error {
 func (s *Store) maskConfig(cfg EmailProviderConfig) EmailProviderConfigResponse {
 	creds, err := s.DecryptCredentials(cfg.CredentialsEncrypted)
 	if err != nil {
+		slog.Warn("email config decrypt failed while masking", "org_id", cfg.OrganizationID, "id", cfg.ID, "err", err)
 		creds = map[string]string{}
 	}
 	apiKey := creds["apiKey"]
@@ -193,7 +205,7 @@ func (s *Store) maskConfig(cfg EmailProviderConfig) EmailProviderConfigResponse 
 		FromName:       creds["fromName"],
 		BrandName:      creds[BrandNameKey],
 		Active:         cfg.Active,
-		CreatedAt:      cfg.CreatedAt,
-		UpdatedAt:      cfg.UpdatedAt,
+		CreatedAt:      cfg.CreatedAt.UTC(),
+		UpdatedAt:      cfg.UpdatedAt.UTC(),
 	}
 }

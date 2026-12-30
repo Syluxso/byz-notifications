@@ -130,23 +130,29 @@ func run() error {
 	})
 
 	// Deliberately omit a global WriteTimeout so 30-minute SSE streams stay open.
+	// RegisterOnShutdown closes open SSE streams immediately so srv.Shutdown
+	// returns promptly instead of hitting the 10-second drain deadline.
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	srv.RegisterOnShutdown(func() { _ = hub.Close(context.Background()) })
 	logger.Info("byz-notifications starting", "addr", srv.Addr, "kafka", cfg.KafkaEnabled)
-	// Stop consuming, close SSE streams, then close the Postgres pool.
+	// Stop consuming, close SSE streams (idempotent), then close the Postgres pool.
 	return shutdown.Run(ctx, srv, cons.Close, hub.Close, pstore.Closer(db))
 }
 
 // normalizeDBURL converts Java's jdbc:postgresql:// URL (plus optional DB_USER
 // and DB_PASS) into a standard postgres:// DSN accepted by pgx.
+// Preserves sslmode when omitted (pgx defaults to prefer, matching JDBC), and
+// falls back to Java's default db/db credentials only for bare jdbc: URLs.
 func normalizeDBURL(raw, user, pass string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
+	isJDBC := strings.HasPrefix(raw, "jdbc:")
 	raw = strings.TrimPrefix(raw, "jdbc:")
 	if strings.HasPrefix(raw, "postgresql://") {
 		raw = "postgres://" + strings.TrimPrefix(raw, "postgresql://")
@@ -155,17 +161,20 @@ func normalizeDBURL(raw, user, pass string) string {
 	if err != nil {
 		return raw
 	}
-	if u.User == nil && user != "" {
-		if pass != "" {
-			u.User = url.UserPassword(user, pass)
-		} else {
-			u.User = url.User(user)
+	if u.User == nil {
+		if user == "" && isJDBC {
+			user = "db"
+			if pass == "" {
+				pass = "db"
+			}
 		}
-	}
-	if u.Query().Get("sslmode") == "" {
-		q := u.Query()
-		q.Set("sslmode", "disable")
-		u.RawQuery = q.Encode()
+		if user != "" {
+			if pass != "" {
+				u.User = url.UserPassword(user, pass)
+			} else {
+				u.User = url.User(user)
+			}
+		}
 	}
 	return u.String()
 }
