@@ -1,0 +1,155 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/Syluxso/byz-notifications/drivers"
+	"github.com/Syluxso/byz-notifications/store"
+)
+
+// EmailSendRequest matches Java's EmailSendRequest record.
+type EmailSendRequest struct {
+	OrganizationID string  `json:"organizationId"`
+	ToEmail        string  `json:"toEmail"`
+	ToName         string  `json:"toName"`
+	Subject        string  `json:"subject"`
+	HTMLBody       string  `json:"htmlBody"`
+	UserID         *string `json:"userId"`
+	TenantID       *string `json:"tenantId"`
+	Source         string  `json:"source"`
+	Priority       string  `json:"priority"`
+}
+
+// EmailSendResult matches Java's EmailSendResult record.
+type EmailSendResult struct {
+	Success        bool    `json:"success"`
+	Message        string  `json:"message"`
+	NotificationID *string `json:"notificationId"`
+}
+
+// EmailSender sends one transactional email, records its queued -> sent|failed
+// lifecycle in notifications.notifications, and returns the notification id.
+type EmailSender struct {
+	Store     *store.Store
+	Providers map[string]drivers.Provider
+}
+
+var errBadEmailState = errors.New("email configuration error")
+
+// Send resolves the org's active provider config, records the attempt, and
+// dispatches through the matching driver.
+func (es *EmailSender) Send(ctx context.Context, req EmailSendRequest, fallbackOrgID string) (EmailSendResult, int, error) {
+	orgID := strings.TrimSpace(req.OrganizationID)
+	if orgID == "" {
+		orgID = fallbackOrgID
+	}
+	if !isUUID(orgID) {
+		return EmailSendResult{Success: false, Message: "Organization ID required — not in request or JWT"}, http.StatusBadRequest, errBadEmailState
+	}
+
+	cfg, err := es.Store.GetEmailConfigByOrg(ctx, orgID)
+	if errors.Is(err, store.ErrNotFound) {
+		msg := "No email config found for organization " + orgID
+		return EmailSendResult{Success: false, Message: msg}, http.StatusBadRequest, errBadEmailState
+	}
+	if err != nil {
+		return EmailSendResult{Success: false, Message: "Send failed: " + err.Error()}, http.StatusInternalServerError, err
+	}
+	if !cfg.Active {
+		msg := "Email config for this organization is inactive"
+		return EmailSendResult{Success: false, Message: msg}, http.StatusBadRequest, errBadEmailState
+	}
+	driver, ok := es.Providers[cfg.Provider]
+	if !ok {
+		msg := "No driver registered for provider: " + cfg.Provider
+		return EmailSendResult{Success: false, Message: msg}, http.StatusBadRequest, errBadEmailState
+	}
+
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "admin"
+	}
+	priority := strings.TrimSpace(req.Priority)
+	if priority == "" {
+		priority = "normal"
+	}
+	initData := marshalEmailData(req, cfg.Provider, "")
+	row, err := store.CreateNotification(ctx, es.Store.DB(), store.CreateNotificationParams{
+		OrganizationID: orgID,
+		TenantID:       req.TenantID,
+		UserID:         req.UserID,
+		Channel:        "email",
+		Status:         "queued",
+		DeliveryMode:   "direct",
+		Title:          req.Subject,
+		Message:        "Email to: " + req.ToEmail,
+		Data:           &initData,
+		Source:         &source,
+		Priority:       priority,
+	})
+	if err != nil {
+		return EmailSendResult{Success: false, Message: "Send failed: " + err.Error()}, http.StatusInternalServerError, err
+	}
+
+	creds, err := es.Store.DecryptCredentials(cfg.CredentialsEncrypted)
+	if err != nil {
+		failData := marshalEmailData(req, cfg.Provider, err.Error())
+		_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData)
+		return EmailSendResult{Success: false, Message: "Send failed: Failed to decrypt email credentials"}, http.StatusInternalServerError, err
+	}
+
+	err = driver.Send(ctx, creds, drivers.Message{
+		ToEmail:  req.ToEmail,
+		ToName:   req.ToName,
+		Subject:  req.Subject,
+		HTMLBody: req.HTMLBody,
+	})
+	if err != nil {
+		failData := marshalEmailData(req, cfg.Provider, err.Error())
+		_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData)
+		var up *drivers.UpstreamError
+		if errors.As(err, &up) {
+			return EmailSendResult{Success: false, Message: "Provider error: " + up.Body}, up.Status, err
+		}
+		return EmailSendResult{Success: false, Message: "Send failed: " + err.Error()}, http.StatusInternalServerError, err
+	}
+
+	_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "sent", nil)
+	id := row.ID
+	return EmailSendResult{Success: true, Message: "Email sent successfully", NotificationID: &id}, http.StatusOK, nil
+}
+
+func (s *Server) sendEmail(w http.ResponseWriter, r *http.Request) {
+	var req EmailSendRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, EmailSendResult{Success: false, Message: "Invalid JSON body"})
+		return
+	}
+	if s.opts.Email == nil {
+		writeJSON(w, http.StatusServiceUnavailable, EmailSendResult{Success: false, Message: "Email sender unavailable"})
+		return
+	}
+	res, status, _ := s.opts.Email.Send(r.Context(), req, requestOrgID(r))
+	writeJSON(w, status, res)
+}
+
+func marshalEmailData(req EmailSendRequest, provider, errMsg string) string {
+	m := map[string]string{
+		"toEmail":  req.ToEmail,
+		"toName":   req.ToName,
+		"subject":  req.Subject,
+		"provider": provider,
+	}
+	if errMsg != "" {
+		m["error"] = errMsg
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
