@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -55,11 +56,14 @@ type Options struct {
 
 // Consumer owns one Kafka consumer group member.
 type Consumer struct {
-	opts    Options
-	h       Handler
-	client  *kgo.Client
-	running sync.WaitGroup
-	once    sync.Once
+	opts   Options
+	h      Handler
+	client *kgo.Client
+
+	mu      sync.Mutex
+	closed  bool
+	running bool
+	done    chan struct{}
 }
 
 var (
@@ -126,21 +130,29 @@ func New(opts Options, h Handler) (*Consumer, error) {
 	return c, nil
 }
 
-// Run polls and processes records until ctx is canceled.
+// Run polls and processes records until ctx is canceled or Close is called.
 func (c *Consumer) Run(ctx context.Context) {
 	if c.client == nil {
 		return
 	}
-	c.running.Add(1)
-	defer c.running.Done()
+	c.mu.Lock()
+	if c.closed || c.running {
+		c.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	c.running = true
+	c.done = done
+	c.mu.Unlock()
+	defer close(done)
 
 	for {
 		fetches := c.client.PollFetches(ctx)
-		if ctx.Err() != nil {
+		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return
 		}
 		for _, fe := range fetches.Errors() {
-			if errors.Is(fe.Err, context.Canceled) {
+			if errors.Is(fe.Err, context.Canceled) || errors.Is(fe.Err, kgo.ErrClientClosed) {
 				return
 			}
 			errorsCnt.WithLabelValues(c.opts.Name, "fetch").Inc()
@@ -192,7 +204,9 @@ func (c *Consumer) handleOne(ctx context.Context, rec *kgo.Record) bool {
 		}
 	}
 
-	if err := c.client.CommitRecords(ctx, rec); err != nil && ctx.Err() == nil {
+	commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.client.CommitRecords(commitCtx, rec); err != nil && !errors.Is(err, kgo.ErrClientClosed) {
 		errorsCnt.WithLabelValues(c.opts.Name, "commit").Inc()
 		c.opts.Logger.Warn("kafka commit failed", "consumer", c.opts.Name, "topic", rec.Topic, "offset", rec.Offset, "err", err)
 	}
@@ -202,19 +216,28 @@ func (c *Consumer) handleOne(ctx context.Context, rec *kgo.Record) bool {
 func (c *Consumer) callSafe(ctx context.Context, rec *kgo.Record) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			c.opts.Logger.Error("kafka handler panicked", "consumer", c.opts.Name, "topic", rec.Topic, "offset", rec.Offset, "panic", r, "stack", string(debug.Stack()))
 			err = Permanent(fmt.Errorf("panic: %v", r))
 		}
 	}()
 	return c.h(ctx, rec)
 }
 
-// Close shuts down the underlying Kafka client and waits for Run to exit.
+// Close shuts down the underlying Kafka client and waits for Run to exit
+// without racing against Run startup.
 func (c *Consumer) Close(_ context.Context) error {
-	c.once.Do(func() {
-		if c.client != nil {
-			c.client.Close()
-		}
-	})
-	c.running.Wait()
+	c.mu.Lock()
+	alreadyClosed := c.closed
+	c.closed = true
+	done := c.done
+	client := c.client
+	c.mu.Unlock()
+
+	if !alreadyClosed && client != nil {
+		client.Close()
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
 }

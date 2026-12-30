@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/Syluxso/byz-notifications/sse"
 	"github.com/Syluxso/byz-notifications/store"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -94,34 +97,53 @@ func (h *Handlers) Handle(ctx context.Context, rec *kgo.Record) error {
 }
 
 // HandleUserLifecycle processes one byz.iam.user event transactionally with
-// processed_events deduplication. Emails run best-effort after DB commit.
+// atomic processed_events claiming. Emails run best-effort after DB commit.
 func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEvent) error {
 	log := h.logger()
 	if !isUUID(ev.EventID) || strings.TrimSpace(ev.Type) == "" {
 		log.Warn("ignoring malformed user lifecycle event")
 		return nil
 	}
+	tenantID, err := sanitizeOptionalUUID(ev.TenantID, "tenantId")
+	if err != nil {
+		return Permanent(err)
+	}
+	deviceIDPtr, err := sanitizeOptionalUUID(ev.DeviceID, "deviceId")
+	if err != nil {
+		return Permanent(err)
+	}
+	ev.TenantID = tenantID
+	ev.DeviceID = deviceIDPtr
 
-	b := resolveBrand(h.Store.BrandName(ctx, ev.OrganizationID))
 	var pushSSE func()
 	var sendEmail func()
 	alreadyDone := false
 
-	err := h.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		seen, err := store.ProcessedEventExists(ctx, tx, ev.EventID)
+	err = h.Store.WithTx(ctx, func(tx *sql.Tx) error {
+		claimed, err := store.ClaimProcessedEvent(ctx, tx, ev.EventID, ev.Type)
 		if err != nil {
-			return err
+			return classifyPgErr(err)
 		}
-		if seen {
+		if !claimed {
 			alreadyDone = true
+			return nil
+		}
+
+		// Look up brand only after claiming so duplicates/unknown events skip decryption.
+		var b brand
+		switch ev.Type {
+		case typeUserRegistered, typePasswordResetRequested, typeDeviceRegistered, typeDeviceRevoked:
+			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
+				return Permanent(errMissingIDs(ev.Type))
+			}
+			b = resolveBrand(h.Store.BrandName(ctx, ev.OrganizationID))
+		default:
+			log.Info("ignoring unknown user lifecycle event", "type", ev.Type, "event_id", ev.EventID)
 			return nil
 		}
 
 		switch ev.Type {
 		case typeUserRegistered:
-			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
-				return Permanent(errMissingIDs("user.registered"))
-			}
 			display := displayNameOrDefault(ev.DisplayName)
 			body := "Welcome, " + display + "! Your account is ready. Explore the platform and complete your profile when you can."
 			if b.custom {
@@ -131,7 +153,7 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 				"Welcome to "+b.name, body, strPtr("/app/me"),
 				map[string]any{"eventId": ev.EventID, "type": ev.Type}, "normal", TopicIAMUser)
 			if err != nil {
-				return err
+				return classifyPgErr(err)
 			}
 			if strings.TrimSpace(ev.Email) != "" {
 				sendEmail = func() {
@@ -150,9 +172,6 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 			}
 
 		case typePasswordResetRequested:
-			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
-				return Permanent(errMissingIDs(typePasswordResetRequested))
-			}
 			if strings.TrimSpace(ev.Email) != "" && strings.TrimSpace(ev.ResetURL) != "" {
 				display := displayNameOrDefault(ev.DisplayName)
 				sendEmail = func() {
@@ -171,9 +190,6 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 			}
 
 		case typeDeviceRegistered:
-			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
-				return Permanent(errMissingIDs(typeDeviceRegistered))
-			}
 			label := strings.TrimSpace(ev.DeviceLabel)
 			if label == "" {
 				label = "A new device"
@@ -195,7 +211,7 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 				"New device signed in", body, strPtr("/app/security/devices"),
 				map[string]any{"eventId": ev.EventID, "type": ev.Type, "deviceId": deviceID}, "high", "byz.iam.device")
 			if err != nil {
-				return err
+				return classifyPgErr(err)
 			}
 			if strings.TrimSpace(ev.Email) != "" {
 				display := displayNameOrDefault(ev.DisplayName)
@@ -215,9 +231,6 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 			}
 
 		case typeDeviceRevoked:
-			if !isUUID(ev.UserID) || !isUUID(ev.OrganizationID) {
-				return Permanent(errMissingIDs(typeDeviceRevoked))
-			}
 			label := strings.TrimSpace(ev.DeviceLabel)
 			if label == "" {
 				label = "A device"
@@ -239,7 +252,7 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 				"Device revoked", body, strPtr("/app/security/devices"),
 				map[string]any{"eventId": ev.EventID, "type": ev.Type, "deviceId": deviceID}, "high", "byz.iam.device")
 			if err != nil {
-				return err
+				return classifyPgErr(err)
 			}
 			if strings.TrimSpace(ev.Email) != "" {
 				display := displayNameOrDefault(ev.DisplayName)
@@ -257,12 +270,8 @@ func (h *Handlers) HandleUserLifecycle(ctx context.Context, ev UserLifecycleEven
 					}, ev.EventID)
 				}
 			}
-
-		default:
-			log.Info("ignoring unknown user lifecycle event", "type", ev.Type, "event_id", ev.EventID)
 		}
-
-		return store.MarkEventProcessed(ctx, tx, ev.EventID, ev.Type)
+		return nil
 	})
 	if err != nil {
 		return err
@@ -287,33 +296,34 @@ func (h *Handlers) HandleIntent(ctx context.Context, ev NotificationIntentEvent)
 		log.Warn("ignoring notification intent without valid eventId")
 		return nil
 	}
+	tenantID, err := sanitizeOptionalUUID(ev.TenantID, "tenantId")
+	if err != nil {
+		return Permanent(err)
+	}
+	ev.TenantID = tenantID
 
 	var pushSSE func()
 	var sendEmail func()
 	alreadyDone := false
 
-	err := h.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		seen, err := store.ProcessedEventExists(ctx, tx, ev.EventID)
-		if err != nil {
-			return err
+	err = h.Store.WithTx(ctx, func(tx *sql.Tx) error {
+		// Match Java NotificationIntentHandler: kind if non-blank, else "notification.intent".
+		eventType := strings.TrimSpace(ev.Kind)
+		if eventType == "" {
+			eventType = typeNotificationIntent
 		}
-		if seen {
+		claimed, err := store.ClaimProcessedEvent(ctx, tx, ev.EventID, eventType)
+		if err != nil {
+			return classifyPgErr(err)
+		}
+		if !claimed {
 			alreadyDone = true
 			return nil
 		}
 
-		eventType := strings.TrimSpace(ev.Kind)
-		if eventType == "" {
-			if strings.TrimSpace(ev.Type) != "" {
-				eventType = ev.Type
-			} else {
-				eventType = typeNotificationIntent
-			}
-		}
-
 		if !isUUID(ev.OrganizationID) || !isUUID(ev.UserID) {
 			log.Warn("ignoring notification intent missing org/user", "event_id", ev.EventID)
-			return store.MarkEventProcessed(ctx, tx, ev.EventID, eventType)
+			return nil
 		}
 
 		channels := ev.Channels
@@ -355,7 +365,7 @@ func (h *Handlers) HandleIntent(ctx context.Context, ev NotificationIntentEvent)
 			pushSSE, err = h.insertInApp(ctx, tx, ev.OrganizationID, ev.TenantID, ev.UserID,
 				title, message, ev.Link, data, priority, source)
 			if err != nil {
-				return err
+				return classifyPgErr(err)
 			}
 		}
 
@@ -379,8 +389,7 @@ func (h *Handlers) HandleIntent(ctx context.Context, ev NotificationIntentEvent)
 				}, ev.EventID)
 			}
 		}
-
-		return store.MarkEventProcessed(ctx, tx, ev.EventID, eventType)
+		return nil
 	})
 	if err != nil {
 		return err
@@ -438,7 +447,7 @@ func (h *Handlers) insertInApp(
 		return nil, nil
 	}
 	return func() {
-		go h.SSE.Publish(userID, map[string]any{
+		h.SSE.Publish(userID, map[string]any{
 			"type":         "new_notification",
 			"notification": created,
 			"unreadCount":  unread,
@@ -462,9 +471,36 @@ func (h *Handlers) logger() *slog.Logger {
 	return slog.Default()
 }
 
+// classifyPgErr marks non-retryable Postgres data errors (invalid syntax /
+// string truncation) as Permanent so a poison-pill message never stalls a partition.
+func classifyPgErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "22P02", "22001":
+			return Permanent(err)
+		}
+	}
+	return err
+}
+
+func sanitizeOptionalUUID(p *string, field string) (*string, error) {
+	if p == nil {
+		return nil, nil
+	}
+	s := strings.TrimSpace(*p)
+	if s == "" {
+		return nil, nil
+	}
+	if !isUUID(s) {
+		return nil, fmt.Errorf("%s must be a valid UUID", field)
+	}
+	return &s, nil
+}
+
 type missingIDsError string
 
-func (e missingIDsError) Error() string { return string(e) + " requires userId and organizationId" }
+func (e missingIDsError) Error() string   { return string(e) + " requires userId and organizationId" }
 func errMissingIDs(eventType string) error { return missingIDsError(eventType) }
 
 func isUUID(s string) bool {
