@@ -228,8 +228,8 @@ func TestEndToEnd(t *testing.T) {
 	svcTok := signJWT(jwt.MapClaims{"sub": "swell-api", "organization_id": orgID, "grant_type": "client_credentials"})
 	svcNoOrgTok := signJWT(jwt.MapClaims{"sub": "orphan-svc", "grant_type": "client_credentials"})
 
-	// 1. Health / Readiness / Metrics / Auth guard.
-	for _, path := range []string{"/actuator/health", "/healthz", "/readyz", "/metrics"} {
+	// 1. Health / Readiness / Metrics / Prometheus / Auth guard.
+	for _, path := range []string{"/actuator/health", "/actuator/prometheus", "/healthz", "/readyz", "/metrics"} {
 		resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+path, "", nil, nil)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
@@ -330,16 +330,21 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("list alias = %d body=%s", resp.StatusCode, raw)
 	}
 	var page struct {
-		Content       []map[string]any `json:"content"`
-		TotalElements int64            `json:"totalElements"`
-		TotalPages    int              `json:"totalPages"`
-		Number        int              `json:"number"`
-		Size          int              `json:"size"`
+		Content          []map[string]any `json:"content"`
+		TotalElements    int64            `json:"totalElements"`
+		TotalPages       int              `json:"totalPages"`
+		Number           int              `json:"number"`
+		Size             int              `json:"size"`
+		NumberOfElements int              `json:"numberOfElements"`
+		First            bool             `json:"first"`
+		Last             bool             `json:"last"`
+		Empty            bool             `json:"empty"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil {
 		t.Fatalf("decode page: %v", err)
 	}
-	if page.TotalElements != 2 || page.TotalPages != 2 || page.Number != 0 || page.Size != 1 || len(page.Content) != 1 {
+	if page.TotalElements != 2 || page.TotalPages != 2 || page.Number != 0 || page.Size != 1 || len(page.Content) != 1 ||
+		page.NumberOfElements != 1 || !page.First || page.Last || page.Empty {
 		t.Fatalf("unexpected page envelope: %+v", page)
 	}
 
@@ -493,10 +498,20 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("produce %s: %v", topic, err)
 		}
 	}
-	// user.registered (plus duplicate replay!)
+	// Malformed optional tenantId on email send returns 400 (not 500 Postgres error).
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", userTok, nil, map[string]any{
+		"toEmail":  "parent@example.com",
+		"subject":  "Bad tenant",
+		"htmlBody": "<p>Bad</p>",
+		"tenantId": "not-a-uuid",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad email tenantId = %d %s, want 400", resp.StatusCode, raw)
+	}
+	// user.registered (plus duplicate replay AND empty tenantId string!)
 	regEv := map[string]any{
 		"eventId": regEventID, "type": "user.registered",
-		"organizationId": orgID, "userId": kafkaUser, "email": "k@example.com", "displayName": "Kai",
+		"organizationId": orgID, "tenantId": "", "userId": kafkaUser, "email": "k@example.com", "displayName": "Kai",
 	}
 	produce(consumer.TopicIAMUser, regEv)
 	produce(consumer.TopicIAMUser, regEv) // duplicate must be ignored

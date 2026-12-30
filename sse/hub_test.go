@@ -80,4 +80,15 @@ func TestHubStreamPingAndNonBlockingPublish(t *testing.T) {
 	if hub.ActiveCount() != 1 {
 		t.Fatalf("expected stuck subscriber pruned (active=1), got %d", hub.ActiveCount())
 	}
+
+	// Close terminates open subscriptions promptly; subsequent Subscribe returns immediately.
+	_ = hub.Close(context.Background())
+	if hub.ActiveCount() != 0 {
+		t.Fatalf("expected 0 active subscribers after Close, got %d", hub.ActiveCount())
+	}
+	rr := httptest.NewRecorder()
+	hub.Subscribe(context.Background(), rr, "user-after-close")
+	if rr.Flushed {
+		t.Fatal("Subscribe after Close should not flush response headers")
+	}
 }
