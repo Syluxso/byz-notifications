@@ -2,8 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/Syluxso/byz-notifications/store"
 )
 
 type emailConfigRequest struct {
@@ -19,6 +22,18 @@ func (s *Server) listEmailConfigs(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusInternalServerError, "Internal server error")
 		return
 	}
+	if !isPlatformAdmin(r, s.opts.AdminOrgID) {
+		tokenOrg := requestOrgID(r)
+		if tokenOrg != "" {
+			filtered := make([]store.EmailProviderConfigResponse, 0, len(list))
+			for _, cfg := range list {
+				if strings.EqualFold(cfg.OrganizationID, tokenOrg) {
+					filtered = append(filtered, cfg)
+				}
+			}
+			list = filtered
+		}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -31,6 +46,10 @@ func (s *Server) upsertEmailConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isUUID(req.OrganizationID) {
 		writeMessage(w, http.StatusBadRequest, "organizationId must be a valid UUID")
+		return
+	}
+	if err := checkOrgScope(r, req.OrganizationID, s.opts.AdminOrgID); err != nil {
+		writeMessage(w, http.StatusForbidden, err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Provider) == "" {
@@ -54,6 +73,22 @@ func (s *Server) deleteEmailConfig(w http.ResponseWriter, r *http.Request) {
 	if !isUUID(id) {
 		writeMessage(w, http.StatusBadRequest, "id must be a valid UUID")
 		return
+	}
+	if !isPlatformAdmin(r, s.opts.AdminOrgID) && requestOrgID(r) != "" {
+		cfg, err := s.opts.Store.GetEmailConfigByID(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err != nil {
+			s.log.Error("lookup email config for delete", "id", id, "err", err)
+			writeMessage(w, http.StatusInternalServerError, "Internal server error")
+			return
+		}
+		if err := checkOrgScope(r, cfg.OrganizationID, s.opts.AdminOrgID); err != nil {
+			writeMessage(w, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 	if err := s.opts.Store.DeleteEmailConfig(r.Context(), id); err != nil {
 		s.log.Error("delete email config", "id", id, "err", err)

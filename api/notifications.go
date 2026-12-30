@@ -62,6 +62,10 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusBadRequest, "Organization ID required — not in request or JWT")
 		return
 	}
+	if err := checkOrgScope(r, orgID, s.opts.AdminOrgID); err != nil {
+		writeMessage(w, http.StatusForbidden, err.Error())
+		return
+	}
 
 	var tenantID *string
 	if tid := requestTenantID(r); tid != "" {

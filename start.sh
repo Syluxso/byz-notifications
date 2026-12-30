@@ -19,5 +19,7 @@ export IAM_JWKS_URL="${IAM_JWKS_URL:-https://iam.byzantineapp.dev/.well-known/jw
 export KAFKA_BOOTSTRAP="${KAFKA_BOOTSTRAP:-127.0.0.1:9092}"
 export KAFKA_CONSUMER_GROUP="${KAFKA_CONSUMER_GROUP:-notifications}"
 export BYZ_KAFKA_ENABLED="${BYZ_KAFKA_ENABLED:-true}"
+# Optional: IAM organization UUID granted platform-wide admin access across orgs.
+export BYZ_ADMIN_ORGANIZATION_ID="${BYZ_ADMIN_ORGANIZATION_ID:-}"
 
 exec /opt/services/notifications/byz-notifications

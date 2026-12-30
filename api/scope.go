@@ -94,3 +94,57 @@ func isUUID(s string) bool {
 	_, err := uuid.Parse(s)
 	return err == nil
 }
+
+func isPlatformAdmin(r *http.Request, adminOrgID string) bool {
+	c, ok := iam.ClaimsFrom(r.Context())
+	if !ok {
+		return false
+	}
+	if c.HasRole("platform:admin") {
+		return true
+	}
+	adminOrgID = strings.TrimSpace(adminOrgID)
+	return adminOrgID != "" && strings.EqualFold(c.OrganizationID, adminOrgID)
+}
+
+func isServiceCaller(r *http.Request) bool {
+	c, ok := iam.ClaimsFrom(r.Context())
+	if !ok {
+		return false
+	}
+	return c.IsService() || (c.Subject != "" && !isUUID(c.Subject))
+}
+
+func isAdminOrService(r *http.Request, adminOrgID string) bool {
+	if isPlatformAdmin(r, adminOrgID) || isServiceCaller(r) {
+		return true
+	}
+	c, ok := iam.ClaimsFrom(r.Context())
+	return ok && c.HasRole("org:admin")
+}
+
+// requireAdminOrService blocks ordinary end-user tokens from admin ops,
+// email sending, email config management, and creating notifications.
+func requireAdminOrService(adminOrgID string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isAdminOrService(r, adminOrgID) {
+				writeMessage(w, http.StatusForbidden, "Admin or service token required")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// checkOrgScope prevents non-platform callers from acting on another org's resources.
+func checkOrgScope(r *http.Request, targetOrgID, adminOrgID string) error {
+	if isPlatformAdmin(r, adminOrgID) {
+		return nil
+	}
+	tokenOrg := requestOrgID(r)
+	if tokenOrg != "" && !strings.EqualFold(tokenOrg, targetOrgID) {
+		return errors.New("Organization mismatch")
+	}
+	return nil
+}

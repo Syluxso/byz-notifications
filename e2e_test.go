@@ -208,14 +208,16 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("verifier: %v", err)
 	}
 
+	adminOrgID := uuid.NewString()
 	httpSrv := httptest.NewServer(api.New(api.Options{
-		Store:    st,
-		SSE:      hub,
-		Email:    sender,
-		Verifier: verifier,
-		LogBuf:   logBuf,
-		Ready:    pstore.Health(db),
-		Logger:   logger,
+		Store:      st,
+		SSE:        hub,
+		Email:      sender,
+		Verifier:   verifier,
+		AdminOrgID: adminOrgID,
+		LogBuf:     logBuf,
+		Ready:      pstore.Health(db),
+		Logger:     logger,
 	}))
 	defer httpSrv.Close()
 
@@ -225,6 +227,7 @@ func TestEndToEnd(t *testing.T) {
 	tenantID := uuid.NewString()
 
 	userTok := signJWT(jwt.MapClaims{"sub": userID, "organization_id": orgID, "tenant_id": tenantID})
+	adminTok := signJWT(jwt.MapClaims{"sub": uuid.NewString(), "organization_id": adminOrgID})
 	svcTok := signJWT(jwt.MapClaims{"sub": "swell-api", "organization_id": orgID, "grant_type": "client_credentials"})
 	svcNoOrgTok := signJWT(jwt.MapClaims{"sub": "orphan-svc", "grant_type": "client_credentials"})
 
@@ -254,8 +257,13 @@ func TestEndToEnd(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// 3. Create in-app via canonical path AND read via deprecated alias (byz-platform/notify shape).
-	resp, raw := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/in-app", userTok, nil, map[string]any{
+	// 3. Create in-app via service token (ordinary user token is refused with 403).
+	if resp, _ := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/in-app", userTok, nil, map[string]any{
+		"userId": userID, "title": "Nope", "message": "Forbidden",
+	}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user create in-app = %d, want 403", resp.StatusCode)
+	}
+	resp, raw := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/in-app", svcTok, nil, map[string]any{
 		"userId":   userID,
 		"title":    "Hello",
 		"message":  "First notice",
@@ -309,8 +317,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 	sseCancel()
 
-	// Create a second row under anotherOrgID for the same user -> user_id-only read parity returns BOTH.
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/notifications/in-app", svcTok, nil, map[string]any{
+	// Create a second row under anotherOrgID for the same user using platform admin token -> user_id-only read parity returns BOTH.
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/notifications/in-app", adminTok, nil, map[string]any{
 		"organizationId": otherOrgID,
 		"userId":         userID,
 		"title":          "Second",
@@ -376,8 +384,8 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("unread after mark-all-read = %d %s", resp.StatusCode, raw)
 	}
 
-	// 4. Email provider config upsert merge rules + keyHint masking.
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", userTok, nil, map[string]any{
+	// 4. Email provider config upsert merge rules + keyHint masking (admin/platform token).
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", adminTok, nil, map[string]any{
 		"organizationId": orgID,
 		"provider":       "sendgrid",
 		"credentials": map[string]string{
@@ -394,7 +402,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("bad key masking: %s", raw)
 	}
 	// Update omitting apiKey and brandName -> preserves both!
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", userTok, nil, map[string]any{
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", svcTok, nil, map[string]any{
 		"organizationId": orgID,
 		"provider":       "sendgrid",
 		"credentials": map[string]string{
@@ -408,7 +416,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// 5. Email send (SendGrid success + failure + MailerSend).
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", userTok, nil, map[string]any{
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", svcTok, nil, map[string]any{
 		"toEmail":  "parent@example.com",
 		"toName":   "Alex",
 		"subject":  "Hello",
@@ -418,7 +426,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("sendgrid send = %d %s", resp.StatusCode, raw)
 	}
 	// Deprecated alias upstream failure -> 422.
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email/send", userTok, nil, map[string]any{
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email/send", svcTok, nil, map[string]any{
 		"toEmail":  "parent@example.com",
 		"subject":  "FAIL_ME",
 		"htmlBody": "<p>Boom</p>",
@@ -431,7 +439,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// MailerSend org config + send.
-	resp, _ = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", userTok, nil, map[string]any{
+	resp, _ = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/admin/email-config", adminTok, nil, map[string]any{
 		"organizationId": otherOrgID,
 		"provider":       "mailersend",
 		"credentials": map[string]string{
@@ -443,7 +451,7 @@ func TestEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("mailersend config = %d", resp.StatusCode)
 	}
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", userTok, nil, map[string]any{
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", adminTok, nil, map[string]any{
 		"organizationId": otherOrgID,
 		"toEmail":        "user@other.test",
 		"subject":        "MS Test",
@@ -451,6 +459,21 @@ func TestEndToEnd(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusOK || len(msCalls()) != 1 {
 		t.Fatalf("mailersend send = %d calls=%d body=%s", resp.StatusCode, len(msCalls()), raw)
+	}
+
+	// Cross-org delete refused (403) for org-scoped service token.
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/email-config", adminTok, nil, nil)
+	var allCfgs []struct {
+		ID             string `json:"id"`
+		OrganizationID string `json:"organizationId"`
+	}
+	_ = json.Unmarshal(raw, &allCfgs)
+	for _, cfg := range allCfgs {
+		if cfg.OrganizationID == otherOrgID {
+			if dr, _ := doJSON(t, http.MethodDelete, httpSrv.URL+"/api/v1/admin/email-config/"+cfg.ID, svcTok, nil, nil); dr.StatusCode != http.StatusForbidden {
+				t.Fatalf("cross-org delete email config = %d, want 403", dr.StatusCode)
+			}
+		}
 	}
 
 	// 6. Kafka E2E via kfake: all 4 byz.iam.user events + intent + duplicate replay.
@@ -499,7 +522,7 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}
 	// Malformed optional tenantId on email send returns 400 (not 500 Postgres error).
-	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", userTok, nil, map[string]any{
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/email/send", svcTok, nil, map[string]any{
 		"toEmail":  "parent@example.com",
 		"subject":  "Bad tenant",
 		"htmlBody": "<p>Bad</p>",
@@ -573,19 +596,19 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// 7. Admin ops endpoints (/api/v1/admin/logs and /api/v1/admin/db/tables).
-	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/logs?lines=20", userTok, nil, nil)
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/logs?lines=20", adminTok, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("admin logs = %d %s", resp.StatusCode, raw)
 	}
-	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables", userTok, nil, nil)
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables", adminTok, nil, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"notifications"`) {
 		t.Fatalf("admin db tables = %d %s", resp.StatusCode, raw)
 	}
-	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables/notifications?channel=in_app&size=5", userTok, nil, nil)
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables/notifications?channel=in_app&size=5", adminTok, nil, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"columns"`) || !strings.Contains(string(raw), `"rows"`) {
 		t.Fatalf("admin db rows = %d %s", resp.StatusCode, raw)
 	}
-	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables/unknown_table", userTok, nil, nil); resp.StatusCode != http.StatusBadRequest {
+	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/admin/db/tables/unknown_table", adminTok, nil, nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown db table = %d, want 400", resp.StatusCode)
 	}
 }

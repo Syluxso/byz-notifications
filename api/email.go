@@ -174,6 +174,16 @@ func (s *Server) sendEmail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, EmailSendResult{Success: false, Message: "Email sender unavailable"})
 		return
 	}
+	targetOrg := strings.TrimSpace(req.OrganizationID)
+	if targetOrg == "" {
+		targetOrg = requestOrgID(r)
+	}
+	if isUUID(targetOrg) {
+		if err := checkOrgScope(r, targetOrg, s.opts.AdminOrgID); err != nil {
+			writeJSON(w, http.StatusForbidden, EmailSendResult{Success: false, Message: err.Error()})
+			return
+		}
+	}
 	res, status, _ := s.opts.Email.Send(r.Context(), req, requestOrgID(r))
 	writeJSON(w, status, res)
 }

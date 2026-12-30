@@ -15,13 +15,14 @@ import (
 
 // Options wires the HTTP server.
 type Options struct {
-	Store    *store.Store
-	SSE      *sse.Hub
-	Email    *EmailSender
-	Verifier *iam.Verifier
-	LogBuf   *obs.Buffer
-	Ready    httpx.ReadyFunc
-	Logger   *slog.Logger
+	Store      *store.Store
+	SSE        *sse.Hub
+	Email      *EmailSender
+	Verifier   *iam.Verifier
+	AdminOrgID string
+	LogBuf     *obs.Buffer
+	Ready      httpx.ReadyFunc
+	Logger     *slog.Logger
 }
 
 // Server holds the handlers' shared dependencies.
@@ -52,11 +53,15 @@ func New(opts Options) http.Handler {
 	mux.Handle("GET /actuator/prometheus", obs.Metrics())
 
 	auth := opts.Verifier.FromRequest
+	requirePriv := requireAdminOrService(opts.AdminOrgID)
 	protected := func(h http.HandlerFunc) http.Handler { return auth(withTenantHeader(h)) }
+	adminOrService := func(h http.HandlerFunc) http.Handler { return auth(withTenantHeader(requirePriv(h))) }
 
 	// In-app notifications mounted on both canonical and deprecated base paths.
+	// Creating notices requires an admin or service token; reading/acting on
+	// your own bell accepts any authenticated user (or scoped service token).
 	for _, base := range []string{"/api/v1/notifications", "/api/notifications"} {
-		mux.Handle("POST "+base+"/in-app", protected(s.createInApp))
+		mux.Handle("POST "+base+"/in-app", adminOrService(s.createInApp))
 		mux.Handle("GET "+base, protected(s.listNotifications))
 		mux.Handle("GET "+base+"/unread-count", protected(s.unreadCount))
 		mux.Handle("GET "+base+"/stream", protected(s.streamNotifications))
@@ -66,20 +71,20 @@ func New(opts Options) http.Handler {
 	}
 
 	// Email send mounted on canonical and deprecated alias.
-	mux.Handle("POST /api/v1/email/send", protected(s.sendEmail))
-	mux.Handle("POST /api/v1/admin/email/send", protected(s.sendEmail))
+	mux.Handle("POST /api/v1/email/send", adminOrService(s.sendEmail))
+	mux.Handle("POST /api/v1/admin/email/send", adminOrService(s.sendEmail))
 
 	// Email provider configuration CRUD.
-	mux.Handle("GET /api/v1/admin/email-config", protected(s.listEmailConfigs))
-	mux.Handle("POST /api/v1/admin/email-config", protected(s.upsertEmailConfig))
-	mux.Handle("DELETE /api/v1/admin/email-config/{id}", protected(s.deleteEmailConfig))
+	mux.Handle("GET /api/v1/admin/email-config", adminOrService(s.listEmailConfigs))
+	mux.Handle("POST /api/v1/admin/email-config", adminOrService(s.upsertEmailConfig))
+	mux.Handle("DELETE /api/v1/admin/email-config/{id}", adminOrService(s.deleteEmailConfig))
 
 	// Admin ops endpoints kept for byz-admin compatibility.
 	if opts.LogBuf != nil {
-		mux.Handle("GET /api/v1/admin/logs", protected(obs.LogsHandler(opts.LogBuf).ServeHTTP))
+		mux.Handle("GET /api/v1/admin/logs", adminOrService(obs.LogsHandler(opts.LogBuf).ServeHTTP))
 	}
-	mux.Handle("GET /api/v1/admin/db/tables", protected(s.listTables))
-	mux.Handle("GET /api/v1/admin/db/tables/{table}", protected(s.tableData))
+	mux.Handle("GET /api/v1/admin/db/tables", adminOrService(s.listTables))
+	mux.Handle("GET /api/v1/admin/db/tables/{table}", adminOrService(s.tableData))
 
 	return httpx.Chain(mux,
 		httpx.RequestID,

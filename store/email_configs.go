@@ -62,6 +62,23 @@ func (s *Store) ListEmailConfigs(ctx context.Context) ([]EmailProviderConfigResp
 	return out, rows.Err()
 }
 
+// GetEmailConfigByID returns the raw config row by primary key.
+func (s *Store) GetEmailConfigByID(ctx context.Context, id string) (EmailProviderConfig, error) {
+	var cfg EmailProviderConfig
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, organization_id, provider, credentials_encrypted, active, created_at, updated_at
+		FROM notifications.email_provider_configs
+		WHERE id = $1`, id).
+		Scan(&cfg.ID, &cfg.OrganizationID, &cfg.Provider, &cfg.CredentialsEncrypted, &cfg.Active, &cfg.CreatedAt, &cfg.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EmailProviderConfig{}, ErrNotFound
+	}
+	if err != nil {
+		return EmailProviderConfig{}, fmt.Errorf("get email config by id: %w", err)
+	}
+	return cfg, nil
+}
+
 // GetEmailConfigByOrg returns the raw config row (with encrypted credentials) for orgID.
 func (s *Store) GetEmailConfigByOrg(ctx context.Context, orgID string) (EmailProviderConfig, error) {
 	var cfg EmailProviderConfig
