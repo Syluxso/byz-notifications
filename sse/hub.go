@@ -38,6 +38,11 @@ type Hub struct {
 	log       *slog.Logger
 }
 
+// StreamKey isolates SSE subscriptions and broadcasts per (organization_id, user_id).
+func StreamKey(orgID, userID string) string {
+	return orgID + ":" + userID
+}
+
 // New builds an SSE Hub with Java-matching defaults (25s :ping, 30m TTL).
 func New(opts Options) *Hub {
 	if opts.Heartbeat <= 0 {

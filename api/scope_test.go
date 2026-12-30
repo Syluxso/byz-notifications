@@ -47,13 +47,21 @@ func TestResolveRecipient(t *testing.T) {
 	orgID := uuid.NewString()
 	otherID := uuid.NewString()
 
-	// User token: always uses sub, ignores header/query, no org filter (keeps pre-V5 rows).
+	// User token: always uses sub, ignores header/query, and requires/returns orgFilter.
 	req := httptest.NewRequest(http.MethodGet, "/?userId="+otherID, nil)
 	req.Header.Set(recipientHeader, otherID)
-	req = req.WithContext(iam.WithClaims(req.Context(), iam.Claims{Subject: userID, GrantType: iam.GrantPassword}))
+	req = req.WithContext(iam.WithClaims(req.Context(), iam.Claims{Subject: userID, GrantType: iam.GrantPassword, OrganizationID: orgID}))
 	got, orgFilter, code, err := resolveRecipient(req)
-	if err != nil || code != 0 || got != userID || orgFilter != "" {
-		t.Fatalf("user token: got=(%q,%q,%d,%v) want=(%q,\"\",0,nil)", got, orgFilter, code, err, userID)
+	if err != nil || code != 0 || got != userID || orgFilter != orgID {
+		t.Fatalf("user token: got=(%q,%q,%d,%v) want=(%q,%q,0,nil)", got, orgFilter, code, err, userID, orgID)
+	}
+
+	// User token missing org claim -> 403.
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req = req.WithContext(iam.WithClaims(req.Context(), iam.Claims{Subject: userID, GrantType: iam.GrantPassword}))
+	_, _, code, err = resolveRecipient(req)
+	if err == nil || code != http.StatusForbidden {
+		t.Fatalf("user token missing org: code=%d err=%v, want 403", code, err)
 	}
 
 	// Service token with header + org claim succeeds and returns orgFilter.
@@ -194,10 +202,13 @@ func TestAccessRulesAndStreamRecipient(t *testing.T) {
 	}
 
 	// resolveStreamRecipient
-	if got, code, err := resolveStreamRecipient(userReq); err != nil || code != 0 || got != userID {
-		t.Fatalf("user stream recipient = (%q,%d,%v)", got, code, err)
+	if got, org, code, err := resolveStreamRecipient(userReq); err != nil || code != 0 || got != userID || org != orgA {
+		t.Fatalf("user stream recipient = (%q,%q,%d,%v)", got, org, code, err)
 	}
-	if _, code, err := resolveStreamRecipient(svcReq); err == nil || code != http.StatusForbidden {
+	if _, _, code, err := resolveStreamRecipient(userNoOrgReq); err == nil || code != http.StatusForbidden {
+		t.Fatalf("user without org stream recipient = (%d,%v), want 403", code, err)
+	}
+	if _, _, code, err := resolveStreamRecipient(svcReq); err == nil || code != http.StatusForbidden {
 		t.Fatalf("service stream recipient = (%d,%v), want 403", code, err)
 	}
 }

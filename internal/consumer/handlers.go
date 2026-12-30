@@ -442,12 +442,12 @@ func (h *Handlers) insertInApp(
 	if err != nil {
 		return nil, err
 	}
-	unread, _ := store.UnreadCount(ctx, tx, userID, "")
+	unread, _ := store.UnreadCount(ctx, tx, userID, orgID)
 	if h.SSE == nil {
 		return nil, nil
 	}
 	return func() {
-		h.SSE.Publish(userID, map[string]any{
+		h.SSE.Publish(sse.StreamKey(orgID, userID), map[string]any{
 			"type":         "new_notification",
 			"notification": created,
 			"unreadCount":  unread,

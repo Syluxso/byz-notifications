@@ -58,16 +58,19 @@ func requestOrgID(r *http.Request) string {
 	return ""
 }
 
-// resolveRecipient returns the target user ID and an optional organization
-// filter:
+// resolveRecipient returns the target user ID and organization filter:
 //   - User JWT (non-service token whose sub parses as UUID): sub is always the
-//     recipient and orgFilter is empty so pre-V5 rows remain visible.
+//     recipient and organization_id is required to isolate inbox reads/writes.
 //   - Service JWT (or non-UUID sub): require X-Recipient-Id header (or userId
 //     query param) AND an organization_id claim on the token, and return that
 //     org so all inbox queries stay scoped to the caller's org.
 func resolveRecipient(r *http.Request) (recipient, orgFilter string, status int, err error) {
 	if c, ok := iam.ClaimsFrom(r.Context()); ok && !isService(r) && isUUID(c.Subject) {
-		return c.Subject, "", 0, nil
+		orgID := requestOrgID(r)
+		if orgID == "" {
+			return "", "", http.StatusForbidden, errors.New("Token must include organization_id")
+		}
+		return c.Subject, orgID, 0, nil
 	}
 
 	rawHeader := strings.TrimSpace(r.Header.Get(recipientHeader))
@@ -94,13 +97,17 @@ func resolveRecipient(r *http.Request) (recipient, orgFilter string, status int,
 }
 
 // resolveStreamRecipient permits only user tokens (non-service JWT with a UUID
-// sub) to open an SSE notification stream.
-func resolveStreamRecipient(r *http.Request) (string, int, error) {
+// sub and an organization_id claim) to open an SSE notification stream.
+func resolveStreamRecipient(r *http.Request) (recipient, orgID string, status int, err error) {
 	c, ok := iam.ClaimsFrom(r.Context())
 	if !ok || isService(r) || !isUUID(c.Subject) {
-		return "", http.StatusForbidden, errors.New("Service tokens cannot open notification streams")
+		return "", "", http.StatusForbidden, errors.New("Service tokens cannot open notification streams")
 	}
-	return c.Subject, 0, nil
+	orgID = requestOrgID(r)
+	if orgID == "" {
+		return "", "", http.StatusForbidden, errors.New("Token must include organization_id")
+	}
+	return c.Subject, orgID, 0, nil
 }
 
 func isUUID(s string) bool {

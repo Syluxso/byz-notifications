@@ -226,6 +226,7 @@ func TestEndToEnd(t *testing.T) {
 	tenantID := uuid.NewString()
 
 	userTok := signJWT(jwt.MapClaims{"sub": userID, "organization_id": orgID, "tenant_id": tenantID, "grant_type": "password", "client_id": "swell-front"})
+	otherOrgUserTok := signJWT(jwt.MapClaims{"sub": userID, "organization_id": otherOrgID, "grant_type": "password", "client_id": "swell-front"})
 	userNoOrgTok := signJWT(jwt.MapClaims{"sub": uuid.NewString(), "grant_type": "password", "client_id": "swell-front"})
 	operatorTok := signJWT(jwt.MapClaims{"sub": uuid.NewString(), "organization_id": adminOrgID, "grant_type": "password", "client_id": "byz-admin"})
 	svcTok := signJWT(jwt.MapClaims{"sub": "swell-api", "organization_id": orgID, "grant_type": "client_credentials"})
@@ -242,9 +243,15 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("unauth GET notifications = %d, want 401", resp.StatusCode)
 	}
 
-	// 2. Service token cannot open SSE stream (403); user token opens live stream.
+	// 2. Service token and org-less user token cannot open SSE stream (403); user token opens live stream.
 	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/stream", svcTok, map[string]string{"X-Recipient-Id": userID}, nil); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("service SSE stream = %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/stream", userNoOrgTok, nil, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user no-org SSE stream = %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications", userNoOrgTok, nil, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user no-org list = %d, want 403", resp.StatusCode)
 	}
 	sseCtx, sseCancel := context.WithCancel(ctx)
 	defer sseCancel()
@@ -384,7 +391,43 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("svc cross-org delete = %d, want 404", resp.StatusCode)
 	}
 
-	// User token still sees BOTH rows (preserves pre-V5 rows).
+	// BYZ-67: User token (orgID) sees ONLY its own org's row (NOT otherRow in otherOrgID).
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications?page=0&size=10", userTok, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("user list = %d body=%s", resp.StatusCode, raw)
+	}
+	var userInitialPage struct {
+		Content []struct {
+			ID string `json:"id"`
+		} `json:"content"`
+		TotalElements int64 `json:"totalElements"`
+	}
+	if err := json.Unmarshal(raw, &userInitialPage); err != nil {
+		t.Fatalf("decode user initial page: %v", err)
+	}
+	if userInitialPage.TotalElements != 1 || len(userInitialPage.Content) != 1 || userInitialPage.Content[0].ID != created.ID {
+		t.Fatalf("user list must be org-scoped to %s, got %+v", created.ID, userInitialPage)
+	}
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/unread-count", userTok, nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"count":1`) {
+		t.Fatalf("user unread count = %d %s, want 1", resp.StatusCode, raw)
+	}
+	if resp, _ := doJSON(t, http.MethodPatch, httpSrv.URL+"/api/v1/notifications/"+otherRow.ID+"/read", userTok, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("user cross-org mark read = %d, want 404", resp.StatusCode)
+	}
+	if resp, _ := doJSON(t, http.MethodDelete, httpSrv.URL+"/api/notifications/"+otherRow.ID, userTok, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("user cross-org delete = %d, want 404", resp.StatusCode)
+	}
+
+	// Create a second row in orgID using userTok (proves own-org create works for users) and verify pagination.
+	resp, raw = doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/in-app", userTok, nil, map[string]any{
+		"userId":  userID,
+		"title":   "Same org second",
+		"message": "Second row in orgID",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("user own-org create in-app = %d body=%s", resp.StatusCode, raw)
+	}
 	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/notifications?page=0&size=1", userTok, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("user list alias = %d body=%s", resp.StatusCode, raw)
@@ -408,16 +451,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected page envelope: %+v", page)
 	}
 
-	// Service mark-all-read only affects orgID; user still has 1 unread (otherRow in otherOrgID).
-	if resp, _ := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/mark-all-read", svcTok, map[string]string{"X-Recipient-Id": userID}, nil); resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("svc mark-all-read = %d", resp.StatusCode)
-	}
-	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/unread-count", userTok, nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"count":1`) {
-		t.Fatalf("user unread after svc mark-all-read = %d %s, want 1", resp.StatusCode, raw)
-	}
-
-	// User mark read + soft delete on created.ID, then user mark-all-read clears otherRow -> 0.
+	// User mark read + soft delete on created.ID, then service mark-all-read clears remaining orgID row.
 	if resp, _ := doJSON(t, http.MethodPatch, httpSrv.URL+"/api/v1/notifications/"+created.ID+"/read", userTok, nil, nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("mark read = %d", resp.StatusCode)
 	}
@@ -433,12 +467,17 @@ func TestEndToEnd(t *testing.T) {
 	if delStatus != "deleted" || delAt == nil {
 		t.Fatalf("expected status=deleted & deleted_at set, got status=%q deleted_at=%v", delStatus, delAt)
 	}
-	if resp, _ := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/mark-all-read", userTok, nil, nil); resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("mark-all-read = %d", resp.StatusCode)
+	if resp, _ := doJSON(t, http.MethodPost, httpSrv.URL+"/api/v1/notifications/mark-all-read", svcTok, map[string]string{"X-Recipient-Id": userID}, nil); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("svc mark-all-read = %d", resp.StatusCode)
 	}
 	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/unread-count", userTok, nil, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"count":0`) {
-		t.Fatalf("unread after mark-all-read = %d %s", resp.StatusCode, raw)
+		t.Fatalf("user unread after svc mark-all-read = %d %s, want 0", resp.StatusCode, raw)
+	}
+	// otherOrgUserTok MUST still see otherRow unread (count == 1).
+	resp, raw = doJSON(t, http.MethodGet, httpSrv.URL+"/api/v1/notifications/unread-count", otherOrgUserTok, nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"count":1`) {
+		t.Fatalf("otherOrgUser unread after svc mark-all-read = %d %s, want 1", resp.StatusCode, raw)
 	}
 
 	// 4. Email provider config upsert merge rules + keyHint masking (operator only).

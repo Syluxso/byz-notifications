@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Syluxso/byz-notifications/sse"
 	"github.com/Syluxso/byz-notifications/store"
 )
 
@@ -108,14 +109,14 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID, "")
+	unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID, orgID)
 	if err != nil {
-		s.log.Warn("unread count after create failed", "user_id", userID, "err", err)
+		s.log.Warn("unread count after create failed", "user_id", userID, "org_id", orgID, "err", err)
 	}
 
 	// Non-blocking fan-out after DB commit (called directly to preserve ordering).
 	if s.opts.SSE != nil {
-		s.opts.SSE.Publish(userID, map[string]any{
+		s.opts.SSE.Publish(sse.StreamKey(orgID, userID), map[string]any{
 			"type":         "new_notification",
 			"notification": created,
 			"unreadCount":  unread,
@@ -182,7 +183,7 @@ func (s *Server) unreadCount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamNotifications(w http.ResponseWriter, r *http.Request) {
-	recipient, code, err := resolveStreamRecipient(r)
+	recipient, orgID, code, err := resolveStreamRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
@@ -191,7 +192,7 @@ func (s *Server) streamNotifications(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusServiceUnavailable, "SSE hub unavailable")
 		return
 	}
-	s.opts.SSE.Subscribe(r.Context(), w, recipient)
+	s.opts.SSE.Subscribe(r.Context(), w, sse.StreamKey(orgID, recipient))
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {
