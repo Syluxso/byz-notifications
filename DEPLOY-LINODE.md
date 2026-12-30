@@ -17,8 +17,6 @@ IAM_JWKS_URL=https://iam.byzantineapp.dev/.well-known/jwks.json
 BYZ_KAFKA_ENABLED=true
 KAFKA_BOOTSTRAP=127.0.0.1:9092
 KAFKA_CONSUMER_GROUP=notifications
-# Optional: IAM org UUID granted platform-wide admin access across orgs
-BYZ_ADMIN_ORGANIZATION_ID=<byz-admin-org-uuid>
 ```
 
 *(Java `jdbc:postgresql://...` URLs with `DB_USER` / `DB_PASS` are also accepted directly.)*

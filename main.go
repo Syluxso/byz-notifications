@@ -120,14 +120,13 @@ func run() error {
 	go cons.Run(ctx)
 
 	handler := api.New(api.Options{
-		Store:      st,
-		SSE:        hub,
-		Email:      sender,
-		Verifier:   verifier,
-		AdminOrgID: config.Env("BYZ_ADMIN_ORGANIZATION_ID", ""),
-		LogBuf:     logBuf,
-		Ready:      pstore.Health(db),
-		Logger:     logger,
+		Store:    st,
+		SSE:      hub,
+		Email:    sender,
+		Verifier: verifier,
+		LogBuf:   logBuf,
+		Ready:    pstore.Health(db),
+		Logger:   logger,
 	})
 
 	// Deliberately omit a global WriteTimeout so 30-minute SSE streams stay open.

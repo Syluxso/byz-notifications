@@ -442,7 +442,7 @@ func (h *Handlers) insertInApp(
 	if err != nil {
 		return nil, err
 	}
-	unread, _ := store.UnreadCount(ctx, tx, userID)
+	unread, _ := store.UnreadCount(ctx, tx, userID, "")
 	if h.SSE == nil {
 		return nil, nil
 	}

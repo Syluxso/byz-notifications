@@ -38,11 +38,22 @@ type springPage[T any] struct {
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
-func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "Request body too large"
+		}
+		return http.StatusBadRequest, "Invalid JSON body"
+	}
+	return 0, ""
+}
+
+func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 	var req inAppRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeMessage(w, http.StatusBadRequest, "Invalid JSON body")
+	if code, msg := decodeJSONBody(w, r, &req); code != 0 {
+		writeMessage(w, code, msg)
 		return
 	}
 	if !isUUID(req.UserID) {
@@ -54,16 +65,9 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	orgID := strings.TrimSpace(req.OrganizationID)
-	if orgID == "" {
-		orgID = requestOrgID(r)
-	}
-	if !isUUID(orgID) {
-		writeMessage(w, http.StatusBadRequest, "Organization ID required — not in request or JWT")
-		return
-	}
-	if err := checkOrgScope(r, orgID, s.opts.AdminOrgID); err != nil {
-		writeMessage(w, http.StatusForbidden, err.Error())
+	orgID, code, err := actingOrg(r, req.OrganizationID)
+	if err != nil {
+		writeMessage(w, code, err.Error())
 		return
 	}
 
@@ -104,7 +108,7 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID)
+	unread, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), userID, "")
 	if err != nil {
 		s.log.Warn("unread count after create failed", "user_id", userID, "err", err)
 	}
@@ -121,7 +125,7 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
-	recipient, code, err := resolveRecipient(r)
+	recipient, orgFilter, code, err := resolveRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
@@ -139,7 +143,7 @@ func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, total, err := store.ListNotifications(r.Context(), s.opts.Store.DB(), recipient, status, page, size)
+	items, total, err := store.ListNotifications(r.Context(), s.opts.Store.DB(), recipient, orgFilter, status, page, size)
 	if err != nil {
 		s.log.Error("list notifications", "user_id", recipient, "err", err)
 		writeMessage(w, http.StatusInternalServerError, "Internal server error")
@@ -163,12 +167,12 @@ func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) unreadCount(w http.ResponseWriter, r *http.Request) {
-	recipient, code, err := resolveRecipient(r)
+	recipient, orgFilter, code, err := resolveRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
 	}
-	count, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), recipient)
+	count, err := store.UnreadCount(r.Context(), s.opts.Store.DB(), recipient, orgFilter)
 	if err != nil {
 		s.log.Error("unread count", "user_id", recipient, "err", err)
 		writeMessage(w, http.StatusInternalServerError, "Internal server error")
@@ -178,7 +182,7 @@ func (s *Server) unreadCount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamNotifications(w http.ResponseWriter, r *http.Request) {
-	recipient, code, err := resolveRecipient(r)
+	recipient, code, err := resolveStreamRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
@@ -196,12 +200,12 @@ func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusBadRequest, "id must be a valid UUID")
 		return
 	}
-	recipient, code, err := resolveRecipient(r)
+	recipient, orgFilter, code, err := resolveRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
 	}
-	n, err := store.MarkRead(r.Context(), s.opts.Store.DB(), id, recipient)
+	n, err := store.MarkRead(r.Context(), s.opts.Store.DB(), id, recipient, orgFilter)
 	if errors.Is(err, store.ErrNotFound) {
 		writeMessage(w, http.StatusNotFound, "Not found")
 		return
@@ -215,12 +219,12 @@ func (s *Server) markRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) markAllRead(w http.ResponseWriter, r *http.Request) {
-	recipient, code, err := resolveRecipient(r)
+	recipient, orgFilter, code, err := resolveRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
 	}
-	if _, err := store.MarkAllRead(r.Context(), s.opts.Store.DB(), recipient); err != nil {
+	if _, err := store.MarkAllRead(r.Context(), s.opts.Store.DB(), recipient, orgFilter); err != nil {
 		s.log.Error("mark all read", "user_id", recipient, "err", err)
 		writeMessage(w, http.StatusInternalServerError, "Internal server error")
 		return
@@ -234,12 +238,12 @@ func (s *Server) deleteNotification(w http.ResponseWriter, r *http.Request) {
 		writeMessage(w, http.StatusBadRequest, "id must be a valid UUID")
 		return
 	}
-	recipient, code, err := resolveRecipient(r)
+	recipient, orgFilter, code, err := resolveRecipient(r)
 	if err != nil {
 		writeMessage(w, code, err.Error())
 		return
 	}
-	err = store.SoftDelete(r.Context(), s.opts.Store.DB(), id, recipient)
+	err = store.SoftDelete(r.Context(), s.opts.Store.DB(), id, recipient, orgFilter)
 	if errors.Is(err, store.ErrNotFound) {
 		writeMessage(w, http.StatusNotFound, "Not found")
 		return

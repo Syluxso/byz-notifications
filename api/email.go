@@ -164,27 +164,22 @@ func (es *EmailSender) Send(ctx context.Context, req EmailSendRequest, fallbackO
 }
 
 func (s *Server) sendEmail(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req EmailSendRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, EmailSendResult{Success: false, Message: "Invalid JSON body"})
+	if code, msg := decodeJSONBody(w, r, &req); code != 0 {
+		writeJSON(w, code, EmailSendResult{Success: false, Message: msg})
+		return
+	}
+	orgID, code, err := sendingOrg(r, req.OrganizationID)
+	if err != nil {
+		writeJSON(w, code, EmailSendResult{Success: false, Message: err.Error()})
 		return
 	}
 	if s.opts.Email == nil {
 		writeJSON(w, http.StatusServiceUnavailable, EmailSendResult{Success: false, Message: "Email sender unavailable"})
 		return
 	}
-	targetOrg := strings.TrimSpace(req.OrganizationID)
-	if targetOrg == "" {
-		targetOrg = requestOrgID(r)
-	}
-	if isUUID(targetOrg) {
-		if err := checkOrgScope(r, targetOrg, s.opts.AdminOrgID); err != nil {
-			writeJSON(w, http.StatusForbidden, EmailSendResult{Success: false, Message: err.Error()})
-			return
-		}
-	}
-	res, status, _ := s.opts.Email.Send(r.Context(), req, requestOrgID(r))
+	req.OrganizationID = orgID
+	res, status, _ := s.opts.Email.Send(r.Context(), req, orgID)
 	writeJSON(w, status, res)
 }
 

@@ -10,7 +10,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const recipientHeader = "X-Recipient-Id"
+const (
+	recipientHeader  = "X-Recipient-Id"
+	operatorClientID = "byz-admin"
+)
 
 type tenantCtxKey struct{}
 
@@ -55,36 +58,49 @@ func requestOrgID(r *http.Request) string {
 	return ""
 }
 
-// resolveRecipient matches Java's RecipientResolver:
-//   - User JWT (sub parses as UUID): sub is always the recipient.
-//   - Service JWT (non-UUID sub): require X-Recipient-Id header (or userId
-//     query param) AND an organization_id claim on the token.
-func resolveRecipient(r *http.Request) (string, int, error) {
-	if c, ok := iam.ClaimsFrom(r.Context()); ok && isUUID(c.Subject) {
-		return c.Subject, 0, nil
+// resolveRecipient returns the target user ID and an optional organization
+// filter:
+//   - User JWT (non-service token whose sub parses as UUID): sub is always the
+//     recipient and orgFilter is empty so pre-V5 rows remain visible.
+//   - Service JWT (or non-UUID sub): require X-Recipient-Id header (or userId
+//     query param) AND an organization_id claim on the token, and return that
+//     org so all inbox queries stay scoped to the caller's org.
+func resolveRecipient(r *http.Request) (recipient, orgFilter string, status int, err error) {
+	if c, ok := iam.ClaimsFrom(r.Context()); ok && !isService(r) && isUUID(c.Subject) {
+		return c.Subject, "", 0, nil
 	}
 
 	rawHeader := strings.TrimSpace(r.Header.Get(recipientHeader))
-	var recipient string
 	if rawHeader != "" {
 		if !isUUID(rawHeader) {
-			return "", http.StatusBadRequest, errors.New(recipientHeader + " must be a valid UUID")
+			return "", "", http.StatusBadRequest, errors.New(recipientHeader + " must be a valid UUID")
 		}
 		recipient = rawHeader
 	} else if q := strings.TrimSpace(r.URL.Query().Get("userId")); q != "" {
 		if !isUUID(q) {
-			return "", http.StatusBadRequest, errors.New("userId must be a valid UUID")
+			return "", "", http.StatusBadRequest, errors.New("userId must be a valid UUID")
 		}
 		recipient = q
 	}
 
 	if recipient == "" {
-		return "", http.StatusBadRequest, errors.New("Recipient required: use a subject/user JWT, or send " + recipientHeader + " (or userId) with a service token")
+		return "", "", http.StatusBadRequest, errors.New("Recipient required: use a subject/user JWT, or send " + recipientHeader + " (or userId) with a service token")
 	}
-	if requestOrgID(r) == "" {
-		return "", http.StatusForbidden, errors.New("Service token must include organization_id to act on behalf of a recipient")
+	orgID := requestOrgID(r)
+	if orgID == "" {
+		return "", "", http.StatusForbidden, errors.New("Service token must include organization_id to act on behalf of a recipient")
 	}
-	return recipient, 0, nil
+	return recipient, orgID, 0, nil
+}
+
+// resolveStreamRecipient permits only user tokens (non-service JWT with a UUID
+// sub) to open an SSE notification stream.
+func resolveStreamRecipient(r *http.Request) (string, int, error) {
+	c, ok := iam.ClaimsFrom(r.Context())
+	if !ok || isService(r) || !isUUID(c.Subject) {
+		return "", http.StatusForbidden, errors.New("Service tokens cannot open notification streams")
+	}
+	return c.Subject, 0, nil
 }
 
 func isUUID(s string) bool {
@@ -95,56 +111,60 @@ func isUUID(s string) bool {
 	return err == nil
 }
 
-func isPlatformAdmin(r *http.Request, adminOrgID string) bool {
+// isOperator matches Java's Access.isOperator: grant_type password AND client_id byz-admin.
+func isOperator(r *http.Request) bool {
 	c, ok := iam.ClaimsFrom(r.Context())
-	if !ok {
-		return false
-	}
-	if c.HasRole("platform:admin") {
-		return true
-	}
-	adminOrgID = strings.TrimSpace(adminOrgID)
-	return adminOrgID != "" && strings.EqualFold(c.OrganizationID, adminOrgID)
+	return ok && c.GrantType == iam.GrantPassword && c.ClientID == operatorClientID
 }
 
-func isServiceCaller(r *http.Request) bool {
+// isService matches Java's Access.isService: grant_type client_credentials.
+func isService(r *http.Request) bool {
 	c, ok := iam.ClaimsFrom(r.Context())
-	if !ok {
-		return false
-	}
-	return c.IsService() || (c.Subject != "" && !isUUID(c.Subject))
+	return ok && c.GrantType == iam.GrantClientCredentials
 }
 
-func isAdminOrService(r *http.Request, adminOrgID string) bool {
-	if isPlatformAdmin(r, adminOrgID) || isServiceCaller(r) {
-		return true
-	}
-	c, ok := iam.ClaimsFrom(r.Context())
-	return ok && c.HasRole("org:admin")
+// requireOperator blocks non-operator tokens from admin routes (email configs,
+// DB viewer, and logs).
+func requireOperator(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isOperator(r) {
+			writeMessage(w, http.StatusForbidden, "Operator token required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
-// requireAdminOrService blocks ordinary end-user tokens from admin ops,
-// email sending, email config management, and creating notifications.
-func requireAdminOrService(adminOrgID string) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isAdminOrService(r, adminOrgID) {
-				writeMessage(w, http.StatusForbidden, "Admin or service token required")
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
-// checkOrgScope prevents non-platform callers from acting on another org's resources.
-func checkOrgScope(r *http.Request, targetOrgID, adminOrgID string) error {
-	if isPlatformAdmin(r, adminOrgID) {
-		return nil
+// actingOrg matches Java's Access.actingOrg: operators may act on any valid
+// UUID org (falling back to their JWT org); every other caller is pinned to
+// its own organization_id claim and refused if missing or mismatched.
+func actingOrg(r *http.Request, requestedOrg string) (string, int, error) {
+	requestedOrg = strings.TrimSpace(requestedOrg)
+	if isOperator(r) {
+		org := requestedOrg
+		if org == "" {
+			org = requestOrgID(r)
+		}
+		if !isUUID(org) {
+			return "", http.StatusBadRequest, errors.New("Organization ID required — not in request or JWT")
+		}
+		return org, 0, nil
 	}
 	tokenOrg := requestOrgID(r)
-	if tokenOrg != "" && !strings.EqualFold(tokenOrg, targetOrgID) {
-		return errors.New("Organization mismatch")
+	if tokenOrg == "" {
+		return "", http.StatusForbidden, errors.New("Token must include organization_id")
 	}
-	return nil
+	if requestedOrg != "" && !strings.EqualFold(requestedOrg, tokenOrg) {
+		return "", http.StatusForbidden, errors.New("Organization mismatch")
+	}
+	return tokenOrg, 0, nil
+}
+
+// sendingOrg matches Java's Access.sendingOrg: only operators and service
+// tokens may send email, and non-operators are pinned to their own org.
+func sendingOrg(r *http.Request, requestedOrg string) (string, int, error) {
+	if !isOperator(r) && !isService(r) {
+		return "", http.StatusForbidden, errors.New("Only service or operator tokens may send email")
+	}
+	return actingOrg(r, requestedOrg)
 }

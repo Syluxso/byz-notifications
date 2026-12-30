@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -118,9 +119,10 @@ func UpdateNotificationStatus(ctx context.Context, q DBTX, id, status string, da
 	return nil
 }
 
-// ListNotifications returns one 0-based page filtered by user_id (and optional
-// status), matching Java's exact read semantics.
-func ListNotifications(ctx context.Context, q DBTX, userID, status string, page, size int) ([]Notification, int64, error) {
+// ListNotifications returns one 0-based page filtered by user_id, optional
+// orgID (used for service-token scoping; empty keeps user_id-only reads so
+// pre-V5 rows remain visible), and optional status.
+func ListNotifications(ctx context.Context, q DBTX, userID, orgID, status string, page, size int) ([]Notification, int64, error) {
 	if page < 0 {
 		page = 0
 	}
@@ -131,41 +133,30 @@ func ListNotifications(ctx context.Context, q DBTX, userID, status string, page,
 		return []Notification{}, 0, fmt.Errorf("page out of range")
 	}
 
-	var total int64
-	var rows *sql.Rows
-	var err error
-
-	if status != "" {
-		err = q.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM notifications.notifications
-			WHERE user_id = $1 AND status = $2 AND deleted_at IS NULL`,
-			userID, status).Scan(&total)
-		if err != nil {
-			return nil, 0, fmt.Errorf("count notifications: %w", err)
-		}
-		rows, err = q.QueryContext(ctx, `
-			SELECT `+notificationCols+`
-			FROM notifications.notifications
-			WHERE user_id = $1 AND status = $2 AND deleted_at IS NULL
-			ORDER BY created_at DESC
-			LIMIT $3 OFFSET $4`,
-			userID, status, size, page*size)
-	} else {
-		err = q.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM notifications.notifications
-			WHERE user_id = $1 AND deleted_at IS NULL`,
-			userID).Scan(&total)
-		if err != nil {
-			return nil, 0, fmt.Errorf("count notifications: %w", err)
-		}
-		rows, err = q.QueryContext(ctx, `
-			SELECT `+notificationCols+`
-			FROM notifications.notifications
-			WHERE user_id = $1 AND deleted_at IS NULL
-			ORDER BY created_at DESC
-			LIMIT $2 OFFSET $3`,
-			userID, size, page*size)
+	conds := []string{"user_id = $1", "deleted_at IS NULL"}
+	args := []any{userID}
+	if orgID != "" {
+		args = append(args, orgID)
+		conds = append(conds, fmt.Sprintf("organization_id = $%d", len(args)))
 	}
+	if status != "" {
+		args = append(args, status)
+		conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
+	}
+	where := strings.Join(conds, " AND ")
+
+	var total int64
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM notifications.notifications WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count notifications: %w", err)
+	}
+
+	limitIdx := len(args) + 1
+	offsetIdx := len(args) + 2
+	listArgs := append(append([]any{}, args...), size, page*size)
+	rows, err := q.QueryContext(ctx,
+		fmt.Sprintf(`SELECT %s FROM notifications.notifications WHERE %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`,
+			notificationCols, where, limitIdx, offsetIdx),
+		listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list notifications: %w", err)
 	}
@@ -185,13 +176,22 @@ func ListNotifications(ctx context.Context, q DBTX, userID, status string, page,
 	return items, total, nil
 }
 
-// UnreadCount counts unread, non-deleted notifications for userID.
-func UnreadCount(ctx context.Context, q DBTX, userID string) (int64, error) {
+// UnreadCount counts unread, non-deleted notifications for userID (optionally
+// scoped to orgID when non-empty).
+func UnreadCount(ctx context.Context, q DBTX, userID, orgID string) (int64, error) {
 	var count int64
-	err := q.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM notifications.notifications
-		WHERE user_id = $1 AND status = 'unread' AND deleted_at IS NULL`,
-		userID).Scan(&count)
+	var err error
+	if orgID != "" {
+		err = q.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM notifications.notifications
+			WHERE user_id = $1 AND organization_id = $2 AND status = 'unread' AND deleted_at IS NULL`,
+			userID, orgID).Scan(&count)
+	} else {
+		err = q.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM notifications.notifications
+			WHERE user_id = $1 AND status = 'unread' AND deleted_at IS NULL`,
+			userID).Scan(&count)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("unread count: %w", err)
 	}
@@ -199,13 +199,24 @@ func UnreadCount(ctx context.Context, q DBTX, userID string) (int64, error) {
 }
 
 // MarkRead marks a single notification read and returns the updated row.
-func MarkRead(ctx context.Context, q DBTX, id, userID string) (Notification, error) {
-	row := q.QueryRowContext(ctx, `
-		UPDATE notifications.notifications
-		SET status = 'read', read_at = now(), updated_at = now()
-		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
-		RETURNING `+notificationCols,
-		id, userID)
+// When orgID is non-empty, only rows belonging to that org match.
+func MarkRead(ctx context.Context, q DBTX, id, userID, orgID string) (Notification, error) {
+	var row *sql.Row
+	if orgID != "" {
+		row = q.QueryRowContext(ctx, `
+			UPDATE notifications.notifications
+			SET status = 'read', read_at = now(), updated_at = now()
+			WHERE id = $1 AND user_id = $2 AND organization_id = $3 AND deleted_at IS NULL
+			RETURNING `+notificationCols,
+			id, userID, orgID)
+	} else {
+		row = q.QueryRowContext(ctx, `
+			UPDATE notifications.notifications
+			SET status = 'read', read_at = now(), updated_at = now()
+			WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+			RETURNING `+notificationCols,
+			id, userID)
+	}
 	n, err := scanNotification(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Notification{}, ErrNotFound
@@ -216,13 +227,24 @@ func MarkRead(ctx context.Context, q DBTX, id, userID string) (Notification, err
 	return n, nil
 }
 
-// MarkAllRead marks all unread, non-deleted notifications for userID as read.
-func MarkAllRead(ctx context.Context, q DBTX, userID string) (int64, error) {
-	res, err := q.ExecContext(ctx, `
-		UPDATE notifications.notifications
-		SET status = 'read', read_at = now(), updated_at = now()
-		WHERE user_id = $1 AND status = 'unread' AND deleted_at IS NULL`,
-		userID)
+// MarkAllRead marks all unread, non-deleted notifications for userID as read
+// (optionally scoped to orgID when non-empty).
+func MarkAllRead(ctx context.Context, q DBTX, userID, orgID string) (int64, error) {
+	var res sql.Result
+	var err error
+	if orgID != "" {
+		res, err = q.ExecContext(ctx, `
+			UPDATE notifications.notifications
+			SET status = 'read', read_at = now(), updated_at = now()
+			WHERE user_id = $1 AND organization_id = $2 AND status = 'unread' AND deleted_at IS NULL`,
+			userID, orgID)
+	} else {
+		res, err = q.ExecContext(ctx, `
+			UPDATE notifications.notifications
+			SET status = 'read', read_at = now(), updated_at = now()
+			WHERE user_id = $1 AND status = 'unread' AND deleted_at IS NULL`,
+			userID)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("mark all read: %w", err)
 	}
@@ -230,12 +252,23 @@ func MarkAllRead(ctx context.Context, q DBTX, userID string) (int64, error) {
 }
 
 // SoftDelete matches Java's Notification.softDelete(): sets deleted_at and status='deleted'.
-func SoftDelete(ctx context.Context, q DBTX, id, userID string) error {
-	res, err := q.ExecContext(ctx, `
-		UPDATE notifications.notifications
-		SET deleted_at = now(), status = 'deleted', updated_at = now()
-		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-		id, userID)
+// When orgID is non-empty, only rows belonging to that org match.
+func SoftDelete(ctx context.Context, q DBTX, id, userID, orgID string) error {
+	var res sql.Result
+	var err error
+	if orgID != "" {
+		res, err = q.ExecContext(ctx, `
+			UPDATE notifications.notifications
+			SET deleted_at = now(), status = 'deleted', updated_at = now()
+			WHERE id = $1 AND user_id = $2 AND organization_id = $3 AND deleted_at IS NULL`,
+			id, userID, orgID)
+	} else {
+		res, err = q.ExecContext(ctx, `
+			UPDATE notifications.notifications
+			SET deleted_at = now(), status = 'deleted', updated_at = now()
+			WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+			id, userID)
+	}
 	if err != nil {
 		return fmt.Errorf("soft delete notification: %w", err)
 	}
