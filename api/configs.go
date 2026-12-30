@@ -23,6 +23,7 @@ func (s *Server) listEmailConfigs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) upsertEmailConfig(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req emailConfigRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeMessage(w, http.StatusBadRequest, "Invalid JSON body")

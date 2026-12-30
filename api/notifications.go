@@ -22,17 +22,24 @@ type inAppRequest struct {
 	Source         *string        `json:"source"`
 }
 
-// springPage matches Spring Data's Page envelope and byz-platform/notify.Page
-// (0-based page index).
+// springPage matches Spring Data's Page envelope (0-based page index),
+// including metadata fields used by frontends alongside byz-platform/notify.
 type springPage[T any] struct {
-	Content       []T   `json:"content"`
-	TotalElements int64 `json:"totalElements"`
-	TotalPages    int   `json:"totalPages"`
-	Number        int   `json:"number"`
-	Size          int   `json:"size"`
+	Content          []T   `json:"content"`
+	TotalElements    int64 `json:"totalElements"`
+	TotalPages       int   `json:"totalPages"`
+	Number           int   `json:"number"`
+	Size             int   `json:"size"`
+	NumberOfElements int   `json:"numberOfElements"`
+	First            bool  `json:"first"`
+	Last             bool  `json:"last"`
+	Empty            bool  `json:"empty"`
 }
 
+const maxJSONBodyBytes = 1 << 20 // 1 MiB
+
 func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req inAppRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeMessage(w, http.StatusBadRequest, "Invalid JSON body")
@@ -98,14 +105,13 @@ func (s *Server) createInApp(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("unread count after create failed", "user_id", userID, "err", err)
 	}
 
-	// Non-blocking async fan-out after DB commit.
+	// Non-blocking fan-out after DB commit (called directly to preserve ordering).
 	if s.opts.SSE != nil {
-		payload := map[string]any{
+		s.opts.SSE.Publish(userID, map[string]any{
 			"type":         "new_notification",
 			"notification": created,
 			"unreadCount":  unread,
-		}
-		go s.opts.SSE.Publish(userID, payload)
+		})
 	}
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -140,11 +146,15 @@ func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
 		totalPages = int(math.Ceil(float64(total) / float64(size)))
 	}
 	writeJSON(w, http.StatusOK, springPage[store.Notification]{
-		Content:       items,
-		TotalElements: total,
-		TotalPages:    totalPages,
-		Number:        page,
-		Size:          size,
+		Content:          items,
+		TotalElements:    total,
+		TotalPages:       totalPages,
+		Number:           page,
+		Size:             size,
+		NumberOfElements: len(items),
+		First:            page == 0,
+		Last:             totalPages == 0 || page >= totalPages-1,
+		Empty:            len(items) == 0,
 	})
 }
 

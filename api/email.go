@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -36,6 +37,28 @@ type EmailSendResult struct {
 type EmailSender struct {
 	Store     *store.Store
 	Providers map[string]drivers.Provider
+	Logger    *slog.Logger
+}
+
+func (es *EmailSender) log() *slog.Logger {
+	if es.Logger != nil {
+		return es.Logger
+	}
+	return slog.Default()
+}
+
+func cleanOptionalUUID(p *string, field string) (*string, error) {
+	if p == nil {
+		return nil, nil
+	}
+	s := strings.TrimSpace(*p)
+	if s == "" {
+		return nil, nil
+	}
+	if !isUUID(s) {
+		return nil, errors.New(field + " must be a valid UUID")
+	}
+	return &s, nil
 }
 
 var errBadEmailState = errors.New("email configuration error")
@@ -43,6 +66,17 @@ var errBadEmailState = errors.New("email configuration error")
 // Send resolves the org's active provider config, records the attempt, and
 // dispatches through the matching driver.
 func (es *EmailSender) Send(ctx context.Context, req EmailSendRequest, fallbackOrgID string) (EmailSendResult, int, error) {
+	userID, err := cleanOptionalUUID(req.UserID, "userId")
+	if err != nil {
+		return EmailSendResult{Success: false, Message: err.Error()}, http.StatusBadRequest, errBadEmailState
+	}
+	tenantID, err := cleanOptionalUUID(req.TenantID, "tenantId")
+	if err != nil {
+		return EmailSendResult{Success: false, Message: err.Error()}, http.StatusBadRequest, errBadEmailState
+	}
+	req.UserID = userID
+	req.TenantID = tenantID
+
 	orgID := strings.TrimSpace(req.OrganizationID)
 	if orgID == "" {
 		orgID = fallbackOrgID
@@ -98,7 +132,9 @@ func (es *EmailSender) Send(ctx context.Context, req EmailSendRequest, fallbackO
 	creds, err := es.Store.DecryptCredentials(cfg.CredentialsEncrypted)
 	if err != nil {
 		failData := marshalEmailData(req, cfg.Provider, err.Error())
-		_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData)
+		if uerr := store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData); uerr != nil {
+			es.log().Warn("update email status failed", "id", row.ID, "status", "failed", "err", uerr)
+		}
 		return EmailSendResult{Success: false, Message: "Send failed: Failed to decrypt email credentials"}, http.StatusInternalServerError, err
 	}
 
@@ -110,20 +146,25 @@ func (es *EmailSender) Send(ctx context.Context, req EmailSendRequest, fallbackO
 	})
 	if err != nil {
 		failData := marshalEmailData(req, cfg.Provider, err.Error())
-		_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData)
+		if uerr := store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "failed", &failData); uerr != nil {
+			es.log().Warn("update email status failed", "id", row.ID, "status", "failed", "err", uerr)
+		}
 		var up *drivers.UpstreamError
-		if errors.As(err, &up) {
+		if errors.As(err, &up) && up.Status >= 400 && up.Status < 500 {
 			return EmailSendResult{Success: false, Message: "Provider error: " + up.Body}, up.Status, err
 		}
 		return EmailSendResult{Success: false, Message: "Send failed: " + err.Error()}, http.StatusInternalServerError, err
 	}
 
-	_ = store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "sent", nil)
+	if uerr := store.UpdateNotificationStatus(ctx, es.Store.DB(), row.ID, "sent", nil); uerr != nil {
+		es.log().Warn("update email status failed", "id", row.ID, "status", "sent", "err", uerr)
+	}
 	id := row.ID
 	return EmailSendResult{Success: true, Message: "Email sent successfully", NotificationID: &id}, http.StatusOK, nil
 }
 
 func (s *Server) sendEmail(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req EmailSendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, EmailSendResult{Success: false, Message: "Invalid JSON body"})

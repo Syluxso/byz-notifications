@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -155,6 +156,10 @@ func (s *Server) tableData(w http.ResponseWriter, r *http.Request) {
 		selectExprs[i] = `"` + c + `"::text`
 	}
 
+	if page > math.MaxInt/size {
+		writeMessage(w, http.StatusBadRequest, "page out of range")
+		return
+	}
 	rowParams := append(append([]any{}, params...), size, page*size)
 	orderBy := resolveOrderBy(columns)
 	query := fmt.Sprintf("SELECT %s FROM %s%s%s LIMIT $%d OFFSET $%d",

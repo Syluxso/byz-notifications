@@ -30,9 +30,12 @@ type Server struct {
 	log  *slog.Logger
 }
 
+// Explicit AllowHeaders are required because Fetch/CORS never matches
+// Authorization against "*".
 var corsOptions = httpx.CORSOptions{
-	AllowMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-	AllowHeaders: []string{"*"},
+	AllowMethods:  []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+	AllowHeaders:  []string{"Authorization", "Content-Type", "X-Tenant-ID", "X-Recipient-Id", "X-Request-Id", "Last-Event-Id"},
+	ExposeHeaders: []string{"X-Request-Id"},
 }
 
 // New builds the HTTP handler with middleware matching the Byzantine Go fleet.
@@ -46,9 +49,10 @@ func New(opts Options) http.Handler {
 	// Public health, readiness (/healthz, /readyz, /actuator/health), and Prometheus metrics.
 	httpx.Health(mux, opts.Ready)
 	mux.Handle("GET /metrics", obs.Metrics())
+	mux.Handle("GET /actuator/prometheus", obs.Metrics())
 
 	auth := opts.Verifier.FromRequest
-	protected := func(h http.HandlerFunc) http.Handler { return auth(h) }
+	protected := func(h http.HandlerFunc) http.Handler { return auth(withTenantHeader(h)) }
 
 	// In-app notifications mounted on both canonical and deprecated base paths.
 	for _, base := range []string{"/api/v1/notifications", "/api/notifications"} {
@@ -80,7 +84,6 @@ func New(opts Options) http.Handler {
 	return httpx.Chain(mux,
 		httpx.RequestID,
 		httpx.CORS(corsOptions),
-		withTenantHeader,
 		obs.HTTPMetrics("byz-notifications"),
 		obs.RequestLogger(opts.Logger),
 	)
